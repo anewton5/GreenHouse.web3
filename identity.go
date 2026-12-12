@@ -1,13 +1,17 @@
 package gonetwork
 
 import (
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"math/big"
 	"time"
 
 	"golang.org/x/crypto/sha3"
+
+	"gonetwork/zk"
 )
 
 // ---------------------------------------------------------------------------
@@ -60,6 +64,14 @@ type CredentialAttestation struct {
 	Jurisdiction      string        // duplicated for fast on-chain eligibility checks
 	ExpiresAt         int64
 	RegistrySignature []byte // same signature as on the parent IdentityCredential
+	// EncryptionPublicKey is the wallet's base64-encoded X25519 public key
+	// (see keys.go EncryptionKeyPair), submitted by the wallet client at
+	// registration time (RegistrationRecord.EncryptionPublicKey) and copied
+	// here by commitIssuedCredential when the credential is issued. Used by
+	// Phase C's RFQ envelope encryption to identify recipients — the wallet's
+	// private half never leaves the client. Empty for wallets onboarded
+	// before Phase C.
+	EncryptionPublicKey string `json:"encryption_public_key,omitempty"`
 }
 
 // CredentialTransaction is broadcast via P2P when the registry issues an attestation.
@@ -96,6 +108,35 @@ type IdentityRegistry interface {
 	// same registry key that signs CredentialAttestations via IssueCredential.
 	// Part of the Phase 2 claim-topic architecture (see claims.go).
 	IssueClaim(walletKey string, topic ClaimTopic, data string, validForDays int) (*Claim, error)
+
+	// IssueZKEligibilityCommitment computes a MiMC commitment binding
+	// rawAttribute to a freshly generated random salt, returning the
+	// commitment (to be stored on-chain via NewClaimWithCommitment) and the
+	// salt. rawAttribute and salt are returned once, out-of-band, to the
+	// wallet holder — never persisted server-side — so only the holder can
+	// later construct a ZKClaimProof witness proving knowledge of
+	// (rawAttribute, salt) satisfying the stored commitment. Part of the
+	// Phase B4 real ZK-KYC proof-issuance path (see
+	// PRIVACY_LAYER_IMPLEMENTATION_PLAN.md).
+	IssueZKEligibilityCommitment(walletKey string, topic ClaimTopic, rawAttribute string) (commitmentHash string, salt []byte, err error)
+}
+
+// computeZKEligibilityCommitment derives a MiMC commitment binding
+// rawAttribute (SHA3-256-encoded into a field element) to a freshly
+// generated random salt, returning the commitment as a hex string and the
+// raw salt bytes. Shared by every IdentityRegistry implementation's
+// IssueZKEligibilityCommitment, mirroring how NewIdentityCredential is the
+// single choke point for CredentialAttestation issuance.
+func computeZKEligibilityCommitment(rawAttribute string) (commitmentHash string, salt []byte, err error) {
+	salt = make([]byte, 32)
+	if _, err := rand.Read(salt); err != nil {
+		return "", nil, fmt.Errorf("failed to generate salt: %w", err)
+	}
+	attrDigest := sha3.Sum256([]byte(rawAttribute))
+	attrInt := new(big.Int).SetBytes(attrDigest[:])
+	saltInt := new(big.Int).SetBytes(salt)
+	commitment := zk.CommitmentHash(attrInt, saltInt)
+	return hex.EncodeToString(commitment.Bytes()), salt, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -286,4 +327,9 @@ func (r *MockIdentityRegistry) RegistryPublicKey() *PublicKey {
 // IssueClaim creates and signs a topic-scoped Claim for walletKey.
 func (r *MockIdentityRegistry) IssueClaim(walletKey string, topic ClaimTopic, data string, validForDays int) (*Claim, error) {
 	return NewClaim(topic, "", walletKey, data, validForDays, r.registryKey)
+}
+
+// IssueZKEligibilityCommitment implements IdentityRegistry.
+func (r *MockIdentityRegistry) IssueZKEligibilityCommitment(walletKey string, topic ClaimTopic, rawAttribute string) (string, []byte, error) {
+	return computeZKEligibilityCommitment(rawAttribute)
 }

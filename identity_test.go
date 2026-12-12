@@ -59,6 +59,22 @@ func TestNewCredential_InvalidJurisdiction(t *testing.T) {
 	assert.Contains(t, err.Error(), "jurisdiction")
 }
 
+func TestIssueZKEligibilityCommitment_MockRegistry(t *testing.T) {
+	reg := makeRegistry(t)
+
+	commitment, salt, err := reg.IssueZKEligibilityCommitment("wallet-1", ClaimTopicKYC, "verified")
+	require.NoError(t, err)
+	assert.NotEmpty(t, commitment)
+	assert.Len(t, salt, 32)
+
+	// Same raw attribute + a fresh salt must not collide (random salt varies
+	// the commitment even for identical inputs).
+	commitment2, salt2, err := reg.IssueZKEligibilityCommitment("wallet-1", ClaimTopicKYC, "verified")
+	require.NoError(t, err)
+	assert.NotEqual(t, salt, salt2)
+	assert.NotEqual(t, commitment, commitment2)
+}
+
 func TestNewCredential_EmptyWalletKey(t *testing.T) {
 	reg := makeRegistry(t)
 	_, err := NewIdentityCredential("", InvestorClassRetail, "DE", 365, reg.registryKey)

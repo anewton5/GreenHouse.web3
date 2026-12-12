@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"golang.org/x/crypto/argon2"
+	"golang.org/x/crypto/nacl/box"
 )
 
 const (
@@ -79,6 +80,49 @@ func (s *Signature) Verify(pubKey *PublicKey, msg []byte) bool {
 	return ed25519.Verify(pubKey.key, msg, s.value)
 }
 
+// ---------------------------------------------------------------------------
+// EncryptionKeyPair — X25519 dual-keypair model (Phase C1)
+//
+// Existing Ed25519 keys (PrivateKey/PublicKey above) remain signing-only.
+// EncryptionKeyPair is a separate, companion X25519 keypair used purely for
+// envelope encryption (see PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase C2's
+// SealRFQFields/OpenRFQFields) — there is no Ed25519→X25519 conversion; the
+// two keypairs are generated independently.
+// ---------------------------------------------------------------------------
+
+// EncryptionKeyPair is an X25519 keypair for use with golang.org/x/crypto/nacl/box.
+type EncryptionKeyPair struct {
+	priv, pub [32]byte
+}
+
+// GenerateEncryptionKeyPair generates a fresh X25519 keypair suitable for
+// nacl/box sealing/opening. Matches the existing Ed25519 custody model: the
+// private half is intended to stay with its owner (wallet or delegate node)
+// and never be transmitted — only PublicBytes() is ever submitted/broadcast.
+func GenerateEncryptionKeyPair() (*EncryptionKeyPair, error) {
+	pub, priv, err := box.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to generate encryption key pair: %w", err)
+	}
+	return &EncryptionKeyPair{priv: *priv, pub: *pub}, nil
+}
+
+// PublicBytes returns the 32-byte X25519 public key.
+func (k *EncryptionKeyPair) PublicBytes() []byte {
+	return k.pub[:]
+}
+
+// EncryptionPublicKeyFromBytes validates and wraps a 32-byte X25519 public
+// key. Returns an error if b is not exactly 32 bytes.
+func EncryptionPublicKeyFromBytes(b []byte) (*[32]byte, error) {
+	if len(b) != 32 {
+		return nil, fmt.Errorf("invalid encryption public key length: expected 32 bytes, got %d", len(b))
+	}
+	var out [32]byte
+	copy(out[:], b)
+	return &out, nil
+}
+
 func PublicKeyFromString(pubKeyStr string) (*PublicKey, error) {
 	pubKeyBytes, err := base64.RawURLEncoding.DecodeString(pubKeyStr)
 	if err != nil {
@@ -93,6 +137,7 @@ func PublicKeyFromString(pubKeyStr string) (*PublicKey, error) {
 	}
 	return &PublicKey{key: ed25519.PublicKey(pubKeyBytes)}, nil
 }
+
 // PublicKeyFromHex decodes a 64-character lowercase hex string (32 raw bytes)
 // into a PublicKey. This is the format used by GREENHOUSE_REGISTRY_PUBKEY.
 func PublicKeyFromHex(hexStr string) (*PublicKey, error) {

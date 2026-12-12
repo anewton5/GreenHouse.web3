@@ -324,6 +324,9 @@ func (s *Server) handleGetHoldings(w http.ResponseWriter, r *http.Request) {
 // ---------------------------------------------------------------------------
 
 // handleGetOrderBook returns the current order book state for an asset.
+// Callers who are not a participant in the book (no resting order) and are
+// not an admin receive an aggregated depth view instead of the full book —
+// no order IDs or owner wallet keys are exposed to non-participants.
 // GET /v1/orderbook/{assetID}
 func (s *Server) handleGetOrderBook(w http.ResponseWriter, r *http.Request) {
 	assetID := r.PathValue("assetID")
@@ -332,16 +335,32 @@ func (s *Server) handleGetOrderBook(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "order book not found")
 		return
 	}
+	caller := walletFromCtx(r)
+	isAdmin := len(s.adminWalletKeys) == 0 || s.adminWalletKeys[caller]
+	if !isAdmin && !ob.HasParticipant(caller) {
+		writeJSON(w, http.StatusOK, ob.AggregatedDepth())
+		return
+	}
 	writeJSON(w, http.StatusOK, ob)
 }
 
 // handleListTrades returns trade history, optionally filtered by assetID or walletKey.
+// Filtering by another wallet's key is forbidden unless the caller is an admin.
+// When the caller is not an admin and is not filtering by their own wallet key,
+// results are redacted (no counterparty identities) via gonetwork.RedactTrade.
 // GET /v1/trades?assetID=&walletKey=
 func (s *Server) handleListTrades(w http.ResponseWriter, r *http.Request) {
 	assetFilter := r.URL.Query().Get("assetID")
 	walletFilter := r.URL.Query().Get("walletKey")
 
-	out := make([]gonetwork.Trade, 0)
+	caller := walletFromCtx(r)
+	isAdmin := len(s.adminWalletKeys) == 0 || s.adminWalletKeys[caller]
+	if walletFilter != "" && walletFilter != caller && !isAdmin {
+		writeError(w, http.StatusForbidden, "can only query your own trade history")
+		return
+	}
+
+	matches := make([]gonetwork.Trade, 0)
 	for _, t := range s.bc.Trades {
 		if assetFilter != "" && t.AssetID != assetFilter {
 			continue
@@ -349,7 +368,17 @@ func (s *Server) handleListTrades(w http.ResponseWriter, r *http.Request) {
 		if walletFilter != "" && t.BuyerID != walletFilter && t.SellerID != walletFilter {
 			continue
 		}
-		out = append(out, t)
+		matches = append(matches, t)
+	}
+
+	if isAdmin || (walletFilter != "" && walletFilter == caller) {
+		writeJSON(w, http.StatusOK, matches)
+		return
+	}
+
+	out := make([]gonetwork.TradeTapeEntry, 0, len(matches))
+	for _, t := range matches {
+		out = append(out, gonetwork.RedactTrade(t))
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -422,13 +451,91 @@ func (s *Server) handleCreateRFQRequest(w http.ResponseWriter, r *http.Request) 
 		Status:       gonetwork.RFQRequestStatusOpen,
 		CreatedAt:    now.Unix(),
 	}
+	// onChainReq is the copy embedded in the ledger transaction. When at
+	// least one recipient has a configured encryption public key (Phase
+	// C2/C3), Quantity/LimitPrice are sealed into an Envelope and zeroed on
+	// this copy so the broadcast block payload never carries plaintext for
+	// them. The response below always returns the original, plaintext
+	// rfqReq to the authenticated caller. Wallets with no encryption key on
+	// file yet fall back to plaintext-on-chain for backward compatibility.
+	onChainReq := rfqReq
+	s.bc.Mu.RLock()
+	recipients, recErr := s.bc.RecipientPubKeysForRFQ(req.AssetID, walletKey)
+	s.bc.Mu.RUnlock()
+	if recErr == nil {
+		if env, err := gonetwork.SealRFQFields(gonetwork.RFQSensitiveFields{
+			Quantity:   rfqReq.Quantity,
+			LimitPrice: rfqReq.LimitPrice,
+		}, recipients); err == nil {
+			onChainReq.Envelope = env
+			onChainReq.Quantity = 0
+			onChainReq.LimitPrice = 0
+		}
+	}
 	rfqTx := gonetwork.RFQTransaction{
 		Tx:      gonetwork.Transaction{Sender: walletKey, Receiver: req.AssetID, RequiredSigs: 0, Nonce: now.UnixNano()},
 		Action:  gonetwork.RFQActionRequest,
-		Request: rfqReq,
+		Request: onChainReq,
 	}
 	s.bc.SealRFQBlock([]gonetwork.RFQTransaction{rfqTx})
 	writeJSON(w, http.StatusCreated, rfqReq)
+}
+
+// rfqRequestView/rfqQuoteView (Phase C4) render an RFQRequest/RFQQuote for
+// an HTTP caller who has already passed the existing requester/designated-
+// dealer access check. Quantity/LimitPrice/Price are always > 0 for a
+// genuine, validated submission (see handleCreateRFQRequest/
+// handleCreateRFQQuote), so a zero value alongside a non-nil Envelope can
+// only mean this serving node isn't a recipient and could not decrypt it —
+// in that case the fields are omitted and Confidential is set, rather than
+// silently returning zero as if it were real, decrypted data.
+type rfqRequestView struct {
+	ID           string                     `json:"id"`
+	AssetID      string                     `json:"asset_id"`
+	RequesterKey string                     `json:"requester_key"`
+	Side         gonetwork.OrderSide        `json:"side"`
+	Quantity     float64                    `json:"quantity,omitempty"`
+	LimitPrice   float64                    `json:"limit_price,omitempty"`
+	ExpiresAt    int64                      `json:"expires_at"`
+	Status       gonetwork.RFQRequestStatus `json:"status"`
+	CreatedAt    int64                      `json:"created_at"`
+	Confidential bool                       `json:"confidential,omitempty"`
+}
+
+func newRFQRequestView(req gonetwork.RFQRequest) rfqRequestView {
+	v := rfqRequestView{
+		ID: req.ID, AssetID: req.AssetID, RequesterKey: req.RequesterKey, Side: req.Side,
+		Quantity: req.Quantity, LimitPrice: req.LimitPrice, ExpiresAt: req.ExpiresAt,
+		Status: req.Status, CreatedAt: req.CreatedAt,
+	}
+	if req.Envelope != nil && req.Quantity == 0 {
+		v.Quantity, v.LimitPrice, v.Confidential = 0, 0, true
+	}
+	return v
+}
+
+type rfqQuoteView struct {
+	ID           string                   `json:"id"`
+	RequestID    string                   `json:"request_id"`
+	DealerKey    string                   `json:"dealer_key"`
+	Price        float64                  `json:"price,omitempty"`
+	Quantity     float64                  `json:"quantity,omitempty"`
+	ExpiresAt    int64                    `json:"expires_at"`
+	Status       gonetwork.RFQQuoteStatus `json:"status"`
+	CreatedAt    int64                    `json:"created_at"`
+	Confidential bool                     `json:"confidential,omitempty"`
+}
+
+func newRFQQuoteView(quote gonetwork.RFQQuote) rfqQuoteView {
+	v := rfqQuoteView{
+		ID: quote.ID, RequestID: quote.RequestID, DealerKey: quote.DealerKey,
+		Price: quote.Price, Quantity: quote.Quantity, ExpiresAt: quote.ExpiresAt,
+		Status: quote.Status, CreatedAt: quote.CreatedAt,
+	}
+	if quote.Envelope != nil && (quote.Price == 0 || quote.Quantity == 0) {
+		v.Price, v.Quantity, v.Confidential = 0, 0, true
+	}
+	return v
 }
 
 // handleListRFQRequests lists requests visible to the caller.
@@ -436,7 +543,7 @@ func (s *Server) handleCreateRFQRequest(w http.ResponseWriter, r *http.Request) 
 func (s *Server) handleListRFQRequests(w http.ResponseWriter, r *http.Request) {
 	callerKey := walletFromCtx(r)
 	assetFilter := r.URL.Query().Get("assetID")
-	out := make([]gonetwork.RFQRequest, 0)
+	out := make([]rfqRequestView, 0)
 	for _, req := range s.bc.RFQRequests {
 		if req == nil {
 			continue
@@ -445,7 +552,7 @@ func (s *Server) handleListRFQRequests(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if req.RequesterKey == callerKey || s.bc.MarketMakerRegistry.IsDesignatedMarketMaker(req.AssetID, callerKey) {
-			out = append(out, *req)
+			out = append(out, newRFQRequestView(*req))
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedAt < out[j].CreatedAt })
@@ -495,10 +602,29 @@ func (s *Server) handleCreateRFQQuote(w http.ResponseWriter, r *http.Request) {
 		Status:    gonetwork.RFQQuoteStatusActive,
 		CreatedAt: now.Unix(),
 	}
+	// onChainQuote is the copy embedded in the ledger transaction; see the
+	// matching comment in handleCreateRFQRequest above for the sealing/
+	// fallback rationale. Recipients are resolved from the underlying
+	// request's asset + requester so the requester can always decrypt a
+	// quote against their own request.
+	onChainQuote := quote
+	s.bc.Mu.RLock()
+	recipients, recErr := s.bc.RecipientPubKeysForRFQ(rfqReq.AssetID, rfqReq.RequesterKey)
+	s.bc.Mu.RUnlock()
+	if recErr == nil {
+		if env, err := gonetwork.SealRFQFields(gonetwork.RFQSensitiveFields{
+			Price:    quote.Price,
+			Quantity: quote.Quantity,
+		}, recipients); err == nil {
+			onChainQuote.Envelope = env
+			onChainQuote.Price = 0
+			onChainQuote.Quantity = 0
+		}
+	}
 	rfqTx := gonetwork.RFQTransaction{
 		Tx:     gonetwork.Transaction{Sender: callerKey, Receiver: requestID, RequiredSigs: 0, Nonce: now.UnixNano()},
 		Action: gonetwork.RFQActionQuote,
-		Quote:  quote,
+		Quote:  onChainQuote,
 	}
 	s.bc.SealRFQBlock([]gonetwork.RFQTransaction{rfqTx})
 	writeJSON(w, http.StatusCreated, quote)
@@ -518,10 +644,10 @@ func (s *Server) handleListRFQQuotes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "only the requester may view RFQ quotes")
 		return
 	}
-	out := make([]gonetwork.RFQQuote, 0, len(s.bc.RFQQuotes[requestID]))
+	out := make([]rfqQuoteView, 0, len(s.bc.RFQQuotes[requestID]))
 	for _, quote := range s.bc.RFQQuotes[requestID] {
 		if quote != nil {
-			out = append(out, *quote)
+			out = append(out, newRFQQuoteView(*quote))
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"request_id": requestID, "quotes": out})
@@ -859,14 +985,26 @@ func (s *Server) handleCancelOrder(w http.ResponseWriter, r *http.Request) {
 // Deal endpoints
 // ---------------------------------------------------------------------------
 
-// handleListDeals returns all deals.
+// handleListDeals returns all deals. Callers who are not a participant
+// (issuer, anchor, or co-investor) in a given deal and are not an admin
+// receive a redacted DealSummary for that deal instead of the full record —
+// no co-investor identities or commitment amounts are exposed to them.
 // GET /v1/deals
 func (s *Server) handleListDeals(w http.ResponseWriter, r *http.Request) {
-	deals := make([]*gonetwork.Deal, 0, len(s.bc.Deals))
+	caller := walletFromCtx(r)
+	isAdmin := len(s.adminWalletKeys) == 0 || s.adminWalletKeys[caller]
+	out := make([]any, 0, len(s.bc.Deals))
 	for _, d := range s.bc.Deals {
-		deals = append(deals, d)
+		if d == nil {
+			continue
+		}
+		if isAdmin || d.HasParticipant(caller) {
+			out = append(out, d)
+		} else {
+			out = append(out, d.Summary())
+		}
 	}
-	writeJSON(w, http.StatusOK, deals)
+	writeJSON(w, http.StatusOK, out)
 }
 
 // handleCreateDeal accepts a pre-signed Deal JSON and registers it.
@@ -947,6 +1085,14 @@ func (s *Server) handleAttachAnchor(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
+	s.bc.Mu.RLock()
+	recipients, recipientErr := s.bc.RecipientPubKeysForDeal(d.IssuerKey, anchor.AnchorWalletKey)
+	s.bc.Mu.RUnlock()
+	if recipientErr == nil {
+		if envelope, err := gonetwork.SealDealCommitmentAmount(anchor.CommitmentAmount, recipients); err == nil {
+			anchor.Envelope = envelope
+		}
+	}
 	writeJSON(w, http.StatusOK, d)
 }
 
@@ -959,10 +1105,37 @@ func (s *Server) handleAddCommitment(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "deal not found")
 		return
 	}
-	var c gonetwork.DealCommitment
-	if err := json.NewDecoder(r.Body).Decode(&c); err != nil {
+	var req struct {
+		DealID           string  `json:"deal_id,omitempty"`
+		InvestorKey      string  `json:"investor_key"`
+		CommitmentAmount float64 `json:"commitment_amount"`
+		Currency         string  `json:"currency"`
+		CommittedAt      int64   `json:"committed_at"`
+		Signature        string  `json:"signature"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid commitment payload")
 		return
+	}
+	if req.InvestorKey == "" || req.CommitmentAmount <= 0 || req.Signature == "" {
+		writeError(w, http.StatusBadRequest, "investor_key, commitment_amount and signature are required")
+		return
+	}
+	if req.DealID != "" && req.DealID != dealID {
+		writeError(w, http.StatusBadRequest, "deal_id must match path parameter")
+		return
+	}
+	signature, err := base64.StdEncoding.DecodeString(req.Signature)
+	if err != nil {
+		signature, err = base64.RawURLEncoding.DecodeString(req.Signature)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid signature encoding")
+			return
+		}
+	}
+	c := gonetwork.DealCommitment{
+		DealID: dealID, InvestorKey: req.InvestorKey, CommitmentAmount: req.CommitmentAmount,
+		Currency: req.Currency, CommittedAt: req.CommittedAt, Signature: signature,
 	}
 	pub, err := gonetwork.PublicKeyFromString(c.InvestorKey)
 	if err != nil {
@@ -972,6 +1145,18 @@ func (s *Server) handleAddCommitment(w http.ResponseWriter, r *http.Request) {
 	if err := d.AddCoInvestor(&c, pub, nil); err != nil {
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
+	}
+	s.bc.Mu.RLock()
+	participantKeys := []string{d.IssuerKey, c.InvestorKey}
+	if d.Anchor != nil {
+		participantKeys = append(participantKeys, d.Anchor.AnchorWalletKey)
+	}
+	recipients, recipientErr := s.bc.RecipientPubKeysForDeal(participantKeys...)
+	s.bc.Mu.RUnlock()
+	if recipientErr == nil {
+		if envelope, err := gonetwork.SealDealCommitmentAmount(c.CommitmentAmount, recipients); err == nil {
+			c.Envelope = envelope
+		}
 	}
 	writeJSON(w, http.StatusOK, d)
 }
@@ -1251,6 +1436,15 @@ func (s *Server) handleAdminKYCApprove(w http.ResponseWriter, r *http.Request) {
 // CredentialAttestation carries a valid CredentialHash + RegistrySignature and
 // is auditable as a CredentialTransaction, instead of only some paths doing so.
 func (s *Server) commitIssuedCredential(att *gonetwork.CredentialAttestation) {
+	// Phase C1: carry the wallet's X25519 encryption public key (submitted at
+	// registration time) onto the on-chain attestation, so it becomes
+	// available as an RFQ envelope-encryption recipient once KYC is issued.
+	if att.EncryptionPublicKey == "" {
+		if rec := s.RegRegistry.Get(att.WalletPublicKey); rec != nil {
+			att.EncryptionPublicKey = rec.EncryptionPublicKey
+		}
+	}
+
 	s.bc.Credentials[att.WalletPublicKey] = att
 	s.autoGrantSuitability(att)
 
@@ -1735,6 +1929,11 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		} `json:"consents"`
 		Jurisdiction string `json:"jurisdiction"`
 		ValidForDays int    `json:"valid_for_days"`
+		// EncryptionPublicKey is the wallet's base64-encoded X25519 public key
+		// (client-generated via a nacl/box-compatible keypair), used later for
+		// RFQ envelope encryption (Phase C). Optional — omitted registrations
+		// simply cannot be RFQ envelope recipients until resubmitted/updated.
+		EncryptionPublicKey string `json:"encryption_public_key,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid request body")
@@ -1783,6 +1982,18 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		rec.ValidForDays = body.ValidForDays
 	} else {
 		rec.ValidForDays = 365
+	}
+	if body.EncryptionPublicKey != "" {
+		keyBytes, err := base64.StdEncoding.DecodeString(body.EncryptionPublicKey)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "encryption_public_key must be valid base64")
+			return
+		}
+		if _, err := gonetwork.EncryptionPublicKeyFromBytes(keyBytes); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		rec.EncryptionPublicKey = body.EncryptionPublicKey
 	}
 
 	if errs := rec.Validate(); len(errs) > 0 {
@@ -2148,14 +2359,41 @@ func (s *Server) handleKYCStatus(w http.ResponseWriter, r *http.Request) {
 // handleListClaims returns the effective set of claim-topic attestations for
 // a wallet — both real on-chain Claims and claims synthesized from the
 // legacy CredentialAttestation (the Phase 2 backward-compatible adapter).
+// Restricted to the wallet itself, an admin, or a wallet with a recorded
+// active counterparty relationship (trade or RFQ) with the target wallet —
+// prevents any authenticated caller from reading another wallet's plaintext
+// jurisdiction/investor-class/PEP-clear attributes.
 // GET /v1/claims/{walletKey}
+// claimListView wraps a gonetwork.Claim with an explicit verification marker
+// so API consumers can distinguish ZK-backed claims (CommitmentHash set, no
+// raw attribute ever transmitted on-chain or in this response) from legacy
+// plaintext claims. See PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase B5.
+type claimListView struct {
+	*gonetwork.Claim
+	Verification string `json:"verification,omitempty"`
+}
+
 func (s *Server) handleListClaims(w http.ResponseWriter, r *http.Request) {
 	walletKey := r.PathValue("walletKey")
+	callerKey := walletFromCtx(r)
+	isAdmin := len(s.adminWalletKeys) == 0 || s.adminWalletKeys[callerKey]
+	if callerKey != walletKey && !isAdmin && !gonetwork.HasActiveCounterpartyRelationship(s.bc, callerKey, walletKey) {
+		writeError(w, http.StatusForbidden, "insufficient relationship to view claims for this wallet")
+		return
+	}
 	claims := gonetwork.EffectiveClaims(s.bc, walletKey)
+	views := make([]claimListView, 0, len(claims))
+	for _, c := range claims {
+		view := claimListView{Claim: c}
+		if c.CommitmentHash != "" {
+			view.Verification = "zk"
+		}
+		views = append(views, view)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"wallet_key": walletKey,
-		"count":      len(claims),
-		"claims":     claims,
+		"count":      len(views),
+		"claims":     views,
 	})
 }
 
@@ -2704,7 +2942,15 @@ func (s *Server) handleFillOrder(w http.ResponseWriter, r *http.Request) {
 // s.bc.JurisdictionRules, s.bc.Holdings, s.bc.AMLScreener, s.bc.PendingSARs).
 func (s *Server) checkFillOrderCompliance(orderID string, found *gonetwork.Order, asset *gonetwork.Asset, issuerKey string, fillQty float64, tradeID string) *apiError {
 	// Look up the buyer's credential (may be nil for uncredentialled wallets).
+	// EffectiveCredentialView falls back to a claims-only-onboarded wallet's
+	// ZK-provenance jurisdiction/accredited claims when no legacy
+	// CredentialAttestation exists, so those wallets are not silently skipped
+	// by the G-11 jurisdiction check below (PRIVACY_LAYER_IMPLEMENTATION_PLAN.md
+	// Phase B0).
 	buyerCred := s.bc.Credentials[found.PlacedBy]
+	if buyerCred == nil {
+		buyerCred = gonetwork.EffectiveCredentialView(s.bc, found.PlacedBy)
+	}
 
 	// G-08: reject transfers to wallets with an expired credential.
 	if buyerCred != nil && buyerCred.ExpiresAt > 0 && time.Now().Unix() > buyerCred.ExpiresAt {
@@ -2734,7 +2980,7 @@ func (s *Server) checkFillOrderCompliance(orderID string, found *gonetwork.Order
 			// counted ALL retail credential holders platform-wide, which could
 			// incorrectly block a buyer once any single jurisdiction's cap was
 			// reached anywhere on the platform).
-			currentRetailCount := gonetwork.CountJurisdictionRetailHolders(found.AssetID, buyerCred.Jurisdiction, s.bc.Holdings, s.bc.Credentials)
+			currentRetailCount := gonetwork.CountJurisdictionRetailHolders(found.AssetID, buyerCred.Jurisdiction, s.bc.Holdings, gonetwork.EffectiveCredentialsMap(s.bc, s.bc.Credentials))
 			if err := gonetwork.ApplyJurisdictionRule(rule, nil, buyerCred, asset, 0, currentRetailCount); err != nil {
 				return newAPIError(http.StatusForbidden, err.Error())
 			}
@@ -3672,19 +3918,116 @@ func (s *Server) handleCounterSignAsset(w http.ResponseWriter, r *http.Request) 
 // SAR (Suspicious Activity Report) endpoints   (G-09)
 // ---------------------------------------------------------------------------
 
+type listWindowQuery struct {
+	limit  int
+	offset int
+	since  *int64
+	until  *int64
+}
+
+func parseListWindowQuery(r *http.Request) (listWindowQuery, *apiError) {
+	q := r.URL.Query()
+	out := listWindowQuery{limit: 50}
+
+	if raw := q.Get("limit"); raw != "" {
+		limit, err := strconv.Atoi(raw)
+		if err != nil || limit < 0 {
+			return listWindowQuery{}, newAPIError(http.StatusBadRequest, "limit must be a non-negative integer")
+		}
+		if limit > 500 {
+			limit = 500
+		}
+		out.limit = limit
+	}
+
+	if raw := q.Get("offset"); raw != "" {
+		offset, err := strconv.Atoi(raw)
+		if err != nil || offset < 0 {
+			return listWindowQuery{}, newAPIError(http.StatusBadRequest, "offset must be a non-negative integer")
+		}
+		out.offset = offset
+	}
+
+	if raw := q.Get("since"); raw != "" {
+		since, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return listWindowQuery{}, newAPIError(http.StatusBadRequest, "since must be a unix timestamp")
+		}
+		out.since = &since
+	}
+
+	if raw := q.Get("until"); raw != "" {
+		until, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil {
+			return listWindowQuery{}, newAPIError(http.StatusBadRequest, "until must be a unix timestamp")
+		}
+		out.until = &until
+	}
+
+	if out.since != nil && out.until != nil && *out.since > *out.until {
+		return listWindowQuery{}, newAPIError(http.StatusBadRequest, "since must be less than or equal to until")
+	}
+
+	return out, nil
+}
+
+func withinUnixWindow(ts int64, q listWindowQuery) bool {
+	if q.since != nil && ts < *q.since {
+		return false
+	}
+	if q.until != nil && ts > *q.until {
+		return false
+	}
+	return true
+}
+
+func pageBounds(total, offset, limit int) (int, int) {
+	if offset >= total {
+		return total, total
+	}
+	end := offset + limit
+	if end > total {
+		end = total
+	}
+	return offset, end
+}
+
 // handleListSARs returns all pending Suspicious Activity Report drafts.
 // Only compliance officers (jwtAdmin) may access this list.
 // GET /v1/compliance/sar
-func (s *Server) handleListSARs(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListSARs(w http.ResponseWriter, r *http.Request) {
+	window, apiErr := parseListWindowQuery(r)
+	if apiErr != nil {
+		writeError(w, apiErr.status, apiErr.msg)
+		return
+	}
+
 	s.bc.Mu.RLock()
 	out := make([]*gonetwork.SARDraft, 0, len(s.bc.PendingSARs))
 	for _, sar := range s.bc.PendingSARs {
-		out = append(out, sar)
+		if withinUnixWindow(sar.CreatedAt, window) {
+			out = append(out, sar)
+		}
 	}
 	s.bc.Mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt == out[j].CreatedAt {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].CreatedAt < out[j].CreatedAt
+	})
+
+	total := len(out)
+	start, end := pageBounds(total, window.offset, window.limit)
+	out = out[start:end]
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"count": len(out),
-		"sars":  out,
+		"count":  len(out),
+		"total":  total,
+		"limit":  window.limit,
+		"offset": window.offset,
+		"sars":   out,
 	})
 }
 
@@ -3692,9 +4035,21 @@ func (s *Server) handleListSARs(w http.ResponseWriter, _ *http.Request) {
 // the durable archive bucket. Returns an empty list when no BlockStore is
 // configured (dev/test nodes) rather than erroring.
 // GET /v1/compliance/sar/closed
-func (s *Server) handleListClosedSARs(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListClosedSARs(w http.ResponseWriter, r *http.Request) {
+	window, apiErr := parseListWindowQuery(r)
+	if apiErr != nil {
+		writeError(w, apiErr.status, apiErr.msg)
+		return
+	}
+
 	if s.bc.BlockStore == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"count": 0, "sars": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"count":  0,
+			"total":  0,
+			"limit":  window.limit,
+			"offset": window.offset,
+			"sars":   []any{},
+		})
 		return
 	}
 	closed, err := s.bc.BlockStore.LoadClosedSARs()
@@ -3702,7 +4057,30 @@ func (s *Server) handleListClosedSARs(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load closed SAR archive")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"count": len(closed), "sars": closed})
+
+	filtered := make([]*gonetwork.SARDraft, 0, len(closed))
+	for _, sar := range closed {
+		if withinUnixWindow(sar.CreatedAt, window) {
+			filtered = append(filtered, sar)
+		}
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].CreatedAt == filtered[j].CreatedAt {
+			return filtered[i].ID < filtered[j].ID
+		}
+		return filtered[i].CreatedAt < filtered[j].CreatedAt
+	})
+	total := len(filtered)
+	start, end := pageBounds(total, window.offset, window.limit)
+	filtered = filtered[start:end]
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":  len(filtered),
+		"total":  total,
+		"limit":  window.limit,
+		"offset": window.offset,
+		"sars":   filtered,
+	})
 }
 
 // handleResolveSAR allows a compliance officer to file or dismiss a SAR draft.
@@ -3837,6 +4215,12 @@ func (s *Server) handleUpsertJurisdictionRule(w http.ResponseWriter, r *http.Req
 // Compliance officers and the NCA may request this list at any time (MAR Art 18(7)).
 // GET /v1/assets/{id}/insiders
 func (s *Server) handleListInsiders(w http.ResponseWriter, r *http.Request) {
+	window, apiErr := parseListWindowQuery(r)
+	if apiErr != nil {
+		writeError(w, apiErr.status, apiErr.msg)
+		return
+	}
+
 	assetID := r.PathValue("id")
 	s.bc.Mu.RLock()
 	_, assetExists := s.bc.Assets[assetID]
@@ -3851,13 +4235,40 @@ func (s *Server) handleListInsiders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if list == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"asset_id": assetID, "count": 0, "records": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"asset_id": assetID,
+			"count":    0,
+			"total":    0,
+			"limit":    window.limit,
+			"offset":   window.offset,
+			"records":  []any{},
+		})
 		return
 	}
+
+	filtered := make([]*gonetwork.InsiderRecord, 0, len(active))
+	for _, rec := range active {
+		if withinUnixWindow(rec.AddedAt, window) {
+			filtered = append(filtered, rec)
+		}
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].AddedAt == filtered[j].AddedAt {
+			return filtered[i].ID < filtered[j].ID
+		}
+		return filtered[i].AddedAt < filtered[j].AddedAt
+	})
+	total := len(filtered)
+	start, end := pageBounds(total, window.offset, window.limit)
+	filtered = filtered[start:end]
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"asset_id": assetID,
-		"count":    len(active),
-		"records":  active,
+		"count":    len(filtered),
+		"total":    total,
+		"limit":    window.limit,
+		"offset":   window.offset,
+		"records":  filtered,
 	})
 }
 
@@ -3953,25 +4364,59 @@ func (s *Server) handleRemoveInsider(w http.ResponseWriter, r *http.Request) {
 // handleListSTORs returns all STOR drafts, optionally filtered by resolution.
 // Only compliance officers (jwtAdmin) may access this list.
 // GET /v1/compliance/stor?resolution=pending_review
-func (s *Server) handleListSTORs(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListSTORs(w http.ResponseWriter, r *http.Request) {
+	window, apiErr := parseListWindowQuery(r)
+	if apiErr != nil {
+		writeError(w, apiErr.status, apiErr.msg)
+		return
+	}
+
 	s.bc.Mu.RLock()
 	out := make([]*gonetwork.STORDraft, 0, len(s.bc.PendingSTORs))
 	for _, stor := range s.bc.PendingSTORs {
-		out = append(out, stor)
+		if withinUnixWindow(stor.DetectedAt, window) {
+			out = append(out, stor)
+		}
 	}
 	s.bc.Mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].DetectedAt == out[j].DetectedAt {
+			return out[i].ID < out[j].ID
+		}
+		return out[i].DetectedAt < out[j].DetectedAt
+	})
+	total := len(out)
+	start, end := pageBounds(total, window.offset, window.limit)
+	out = out[start:end]
+
 	writeJSON(w, http.StatusOK, map[string]any{
-		"count": len(out),
-		"stors": out,
+		"count":  len(out),
+		"total":  total,
+		"limit":  window.limit,
+		"offset": window.offset,
+		"stors":  out,
 	})
 }
 
 // handleListClosedSTORs returns resolved STOR drafts from the durable archive
 // bucket. Returns an empty list when no BlockStore is configured.
 // GET /v1/compliance/stor/closed
-func (s *Server) handleListClosedSTORs(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleListClosedSTORs(w http.ResponseWriter, r *http.Request) {
+	window, apiErr := parseListWindowQuery(r)
+	if apiErr != nil {
+		writeError(w, apiErr.status, apiErr.msg)
+		return
+	}
+
 	if s.bc.BlockStore == nil {
-		writeJSON(w, http.StatusOK, map[string]any{"count": 0, "stors": []any{}})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"count":  0,
+			"total":  0,
+			"limit":  window.limit,
+			"offset": window.offset,
+			"stors":  []any{},
+		})
 		return
 	}
 	closed, err := s.bc.BlockStore.LoadClosedSTORs()
@@ -3979,7 +4424,30 @@ func (s *Server) handleListClosedSTORs(w http.ResponseWriter, _ *http.Request) {
 		writeError(w, http.StatusInternalServerError, "failed to load closed STOR archive")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"count": len(closed), "stors": closed})
+
+	filtered := make([]*gonetwork.STORDraft, 0, len(closed))
+	for _, stor := range closed {
+		if withinUnixWindow(stor.DetectedAt, window) {
+			filtered = append(filtered, stor)
+		}
+	}
+	sort.Slice(filtered, func(i, j int) bool {
+		if filtered[i].DetectedAt == filtered[j].DetectedAt {
+			return filtered[i].ID < filtered[j].ID
+		}
+		return filtered[i].DetectedAt < filtered[j].DetectedAt
+	})
+	total := len(filtered)
+	start, end := pageBounds(total, window.offset, window.limit)
+	filtered = filtered[start:end]
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"count":  len(filtered),
+		"total":  total,
+		"limit":  window.limit,
+		"offset": window.offset,
+		"stors":  filtered,
+	})
 }
 
 // handleResolveSTOR allows a compliance officer to file or dismiss a STOR draft.

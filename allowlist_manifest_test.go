@@ -206,6 +206,124 @@ func TestLoadPeerManifest_NoRegistryKey(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
+// LoadPeerManifest — Phase C1 encryption_pubkey extension
+// ---------------------------------------------------------------------------
+
+// signedEntryWithEncryptionKey returns a manifest entry whose signature binds
+// both id and encryptionPubKey together (see allowlistSigningPayload).
+func signedEntryWithEncryptionKey(t *testing.T, registryKey *PrivateKey, id peer.ID, encryptionPubKey [32]byte) map[string]string {
+	t.Helper()
+	hash := sha3.Sum256(allowlistSigningPayload(id, encryptionPubKey))
+	sig := registryKey.Sign(hash[:]).Bytes()
+	return map[string]string{
+		"peer_id":           id.String(),
+		"signature":         hex.EncodeToString(sig),
+		"encryption_pubkey": hex.EncodeToString(encryptionPubKey[:]),
+	}
+}
+
+// TestLoadPeerManifest_ParsesEncryptionPubkey verifies that an entry with a
+// valid encryption_pubkey is admitted and its encryption key becomes
+// retrievable via DelegateEncryptionKey.
+func TestLoadPeerManifest_ParsesEncryptionPubkey(t *testing.T) {
+	registryKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	gater := NewAllowlistGater(registryKey.Public())
+
+	peerA := realPeerID(t)
+	kp, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var encKey [32]byte
+	copy(encKey[:], kp.PublicBytes())
+
+	entries := []map[string]string{signedEntryWithEncryptionKey(t, registryKey, peerA, encKey)}
+	path := writeTempManifest(t, entries)
+
+	require.NoError(t, LoadPeerManifest(path, gater))
+	assert.True(t, gater.InterceptPeerDial(peerA), "peerA should be admitted")
+
+	got, err := DelegateEncryptionKey(gater, peerA.String())
+	require.NoError(t, err)
+	assert.Equal(t, encKey, *got)
+}
+
+// TestLoadPeerManifest_MissingEncryptionPubkeyIsOptional verifies that
+// entries without encryption_pubkey behave exactly as before (peer admitted,
+// no encryption key registered), preserving backward compatibility with
+// pre-Phase-C1 manifests.
+func TestLoadPeerManifest_MissingEncryptionPubkeyIsOptional(t *testing.T) {
+	registryKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	gater := NewAllowlistGater(registryKey.Public())
+
+	peerA := realPeerID(t)
+	entries := []map[string]string{signedEntry(t, registryKey, peerA)}
+	path := writeTempManifest(t, entries)
+
+	require.NoError(t, LoadPeerManifest(path, gater))
+	assert.True(t, gater.InterceptPeerDial(peerA), "peerA should be admitted")
+
+	_, err = DelegateEncryptionKey(gater, peerA.String())
+	assert.Error(t, err, "no encryption key was ever registered for this peer")
+}
+
+// TestLoadPeerManifest_InvalidEncryptionPubkeySkipsEntry verifies that a
+// malformed encryption_pubkey (bad hex or wrong length) causes the entry to
+// be skipped rather than admitted with a corrupt key.
+func TestLoadPeerManifest_InvalidEncryptionPubkeySkipsEntry(t *testing.T) {
+	registryKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	gater := NewAllowlistGater(registryKey.Public())
+
+	// Seed one legitimately-admitted peer so the gater leaves open mode —
+	// otherwise an empty allowed set makes InterceptPeerDial permit everyone,
+	// regardless of whether the bad entry below was actually skipped.
+	controlPeer := realPeerID(t)
+	peerA := realPeerID(t)
+	var encKey [32]byte
+	badEntry := signedEntryWithEncryptionKey(t, registryKey, peerA, encKey)
+	badEntry["encryption_pubkey"] = "not-valid-hex"
+
+	path := writeTempManifest(t, []map[string]string{
+		signedEntry(t, registryKey, controlPeer),
+		badEntry,
+	})
+	require.NoError(t, LoadPeerManifest(path, gater))
+
+	assert.True(t, gater.InterceptPeerDial(controlPeer), "control peer must be admitted")
+	assert.False(t, gater.InterceptPeerDial(peerA), "entry with corrupt encryption_pubkey must be skipped entirely")
+}
+
+// TestAllowPeerWithEncryptionKey_WrongSignatureRejected verifies that a
+// signature computed over the peer ID alone (old scheme) does not satisfy
+// AllowPeerWithEncryptionKey's combined-payload verification.
+func TestAllowPeerWithEncryptionKey_WrongSignatureRejected(t *testing.T) {
+	registryKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	gater := NewAllowlistGater(registryKey.Public())
+
+	// Seed one legitimately-admitted peer so the gater leaves open mode.
+	controlPeer := realPeerID(t)
+	controlHash := sha3.Sum256([]byte(controlPeer))
+	controlSig := registryKey.Sign(controlHash[:]).Bytes()
+	require.NoError(t, gater.AllowPeer(controlPeer, controlSig))
+
+	peerA := realPeerID(t)
+	var encKey [32]byte
+	copy(encKey[:], []byte("0123456789012345678901234567890"))
+
+	// Sign over peer ID alone (the legacy AllowPeer scheme) instead of the
+	// combined payload.
+	legacyHash := sha3.Sum256([]byte(peerA))
+	legacySig := registryKey.Sign(legacyHash[:]).Bytes()
+
+	err = gater.AllowPeerWithEncryptionKey(peerA, encKey, legacySig)
+	require.Error(t, err)
+	assert.True(t, gater.InterceptPeerDial(controlPeer), "control peer must remain admitted")
+	assert.False(t, gater.InterceptPeerDial(peerA), "peer with rejected signature must not be admitted")
+}
+
+// ---------------------------------------------------------------------------
 // NetworkRegistryKey loaded by NewBlockchain
 // ---------------------------------------------------------------------------
 

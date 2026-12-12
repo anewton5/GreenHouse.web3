@@ -89,15 +89,15 @@ func CORSMiddleware(next http.Handler) http.Handler {
 // RateLimitMiddleware
 // ---------------------------------------------------------------------------
 
-// rateLimiter implements a simple per-IP sliding-window rate limiter.
-type rateLimiter struct {
+// ipRateLimiter implements a simple per-IP sliding-window rate limiter.
+type ipRateLimiter struct {
 	mu       sync.Mutex
 	windows  map[string][]int64 // IP → request timestamps (Unix seconds)
 	readMax  int                // max requests per minute for read methods
 	writeMax int                // max requests per minute for write methods
 }
 
-func newRateLimiter() *rateLimiter {
+func newIPRateLimiter() *ipRateLimiter {
 	readMax := 300
 	writeMax := 100
 	if v := os.Getenv("RATE_LIMIT_READ_PER_MIN"); v != "" {
@@ -110,7 +110,7 @@ func newRateLimiter() *rateLimiter {
 			writeMax = n
 		}
 	}
-	return &rateLimiter{
+	return &ipRateLimiter{
 		windows:  make(map[string][]int64),
 		readMax:  readMax,
 		writeMax: writeMax,
@@ -124,7 +124,7 @@ func isWrite(method string) bool {
 }
 
 // allow returns true if the request from ip is within the rate limit.
-func (rl *rateLimiter) allow(ip, method string) bool {
+func (rl *ipRateLimiter) allow(ip, method string) bool {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 
@@ -154,7 +154,7 @@ func (rl *rateLimiter) allow(ip, method string) bool {
 
 // sweepOldEntries removes IPs whose last request was more than ttlSeconds ago.
 // Called periodically by startSweep to prevent unbounded map growth (H-12).
-func (rl *rateLimiter) sweepOldEntries(ttlSeconds int64) {
+func (rl *ipRateLimiter) sweepOldEntries(ttlSeconds int64) {
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
 	cutoff := time.Now().Unix() - ttlSeconds
@@ -165,13 +165,13 @@ func (rl *rateLimiter) sweepOldEntries(ttlSeconds int64) {
 	}
 }
 
-var globalRateLimiter = newRateLimiter()
+var globalRateLimiter = newIPRateLimiter()
 
 // authRateLimiter is a stricter per-IP limiter applied only to authentication
 // endpoints (challenge + verify). Limit: 10 requests/minute per IP.
 // This is 10× tighter than the general write limit and provides the first
 // layer of brute-force protection for Ed25519 challenge-response.
-var authRateLimiter = &rateLimiter{
+var authRateLimiter = &ipRateLimiter{
 	windows:  make(map[string][]int64),
 	readMax:  10,
 	writeMax: 10,

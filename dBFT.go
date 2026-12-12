@@ -30,17 +30,23 @@ type ViewChangeRequest struct {
 
 // Simplified Node structure
 type Node struct {
-	ID              string
-	P2PPeerID       string
-	IsDelegate      bool
-	Stake           int
-	Votes           int
-	PrivateKey      ed25519.PrivateKey
-	PublicKey       ed25519.PublicKey
-	Inbox           chan Message `json:"-"`
-	droppedMessages uint64       `json:"-"`
-	VotingStrategy  VotingStrategy
-	Blockchain      *Blockchain
+	ID         string
+	P2PPeerID  string
+	IsDelegate bool
+	Stake      int
+	Votes      int
+	PrivateKey ed25519.PrivateKey
+	PublicKey  ed25519.PublicKey
+	// EncryptionPublicKey is this delegate's X25519 public key (see keys.go
+	// EncryptionKeyPair), used as an RFQ envelope-encryption recipient once
+	// this node is elected a delegate (see
+	// PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase C1/C3). Zero value means no
+	// encryption key has been configured for this node yet.
+	EncryptionPublicKey [32]byte
+	Inbox               chan Message `json:"-"`
+	droppedMessages     uint64       `json:"-"`
+	VotingStrategy      VotingStrategy
+	Blockchain          *Blockchain
 	// viewChangeRequests accumulates incoming view-change request counts, keyed by
 	// proposed view number. Accessed only inside ProcessMessages (a single goroutine)
 	// so no separate mutex is required.

@@ -186,6 +186,55 @@ func TestUpdateRetailCounts_UnknownCredential_Excluded(t *testing.T) {
 	assert.Empty(t, pe.RetailHoldersByJurisdiction)
 }
 
+func TestCountJurisdictionRetailHolders_CountsClaimsOnlyWallet(t *testing.T) {
+	bc := newClaimsTestBlockchain(t)
+	claimsOnlyWallet := "wallet-claims-only-retail"
+
+	issuerKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	jurClaim, err := NewClaim(ClaimTopicJurisdictionResident, "", claimsOnlyWallet, "DE", 30, issuerKey)
+	require.NoError(t, err)
+	bc.Claims[claimsOnlyWallet] = []*Claim{jurClaim}
+
+	holdings := map[string]*AssetHolding{
+		HoldingKey(claimsOnlyWallet, "asset-1"): {HolderID: claimsOnlyWallet, AssetID: "asset-1", Balance: 100},
+	}
+	bc.Holdings = holdings
+
+	// Passing bc.Credentials directly (no B0 fix) would count zero, since the
+	// claims-only wallet has no legacy CredentialAttestation entry.
+	assert.Equal(t, 0, CountJurisdictionRetailHolders("asset-1", "DE", holdings, bc.Credentials))
+
+	// EffectiveCredentialsMap supplements bc.Credentials with a synthesized
+	// view for the claims-only wallet, so it is now correctly counted.
+	effective := EffectiveCredentialsMap(bc, bc.Credentials)
+	assert.Equal(t, 1, CountJurisdictionRetailHolders("asset-1", "DE", holdings, effective))
+}
+
+func TestUpdateRetailCounts_CountsClaimsOnlyWallet(t *testing.T) {
+	bc := newClaimsTestBlockchain(t)
+	claimsOnlyWallet := "wallet-claims-only-retail-2"
+
+	issuerKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	jurClaim, err := NewClaim(ClaimTopicJurisdictionResident, "", claimsOnlyWallet, "IT", 30, issuerKey)
+	require.NoError(t, err)
+	bc.Claims[claimsOnlyWallet] = []*Claim{jurClaim}
+
+	holdings := map[string]*AssetHolding{
+		HoldingKey(claimsOnlyWallet, "asset-1"): {HolderID: claimsOnlyWallet, AssetID: "asset-1", Balance: 50},
+	}
+	bc.Holdings = holdings
+
+	pe := NewProspectusExemption("asset-1", ExemptionProspectusArt1_4, 149, nil)
+	UpdateRetailCounts(pe, holdings, bc.Credentials)
+	assert.Equal(t, 0, pe.RetailHoldersByJurisdiction["IT"], "without the B0 fix the claims-only wallet is silently skipped")
+
+	pe2 := NewProspectusExemption("asset-1", ExemptionProspectusArt1_4, 149, nil)
+	UpdateRetailCounts(pe2, holdings, EffectiveCredentialsMap(bc, bc.Credentials))
+	assert.Equal(t, 1, pe2.RetailHoldersByJurisdiction["IT"])
+}
+
 // ---------------------------------------------------------------------------
 // InsiderList
 // ---------------------------------------------------------------------------

@@ -56,9 +56,12 @@ var upgrader = websocket.Upgrader{
 
 // wsClient represents a single connected WebSocket subscriber.
 type wsClient struct {
-	conn      *websocket.Conn
-	send      chan []byte
-	subscribe map[string]bool // nil = all events; otherwise filter set
+	conn             *websocket.Conn
+	send             chan []byte
+	subscribe        map[string]bool // nil = all events; otherwise filter set
+	walletKey        string
+	isAdmin          bool
+	isComplianceRead bool
 }
 
 // hub manages all connected WebSocket clients.
@@ -85,16 +88,26 @@ func (h *hub) unregister(c *wsClient) {
 }
 
 // broadcast delivers an event to all clients whose subscription filter matches.
-func (h *hub) broadcast(event gonetwork.StreamEvent) {
-	data, err := json.Marshal(event)
-	if err != nil {
-		return
-	}
+func (h *hub) broadcast(event gonetwork.StreamEvent, transform func(gonetwork.StreamEvent, *wsClient) (gonetwork.StreamEvent, string, bool)) {
+	cache := make(map[string][]byte)
 	h.mu.RLock()
 	defer h.mu.RUnlock()
 	for c := range h.clients {
 		if c.subscribe != nil && !c.subscribe[event.Type] {
 			continue
+		}
+		view, cacheKey, ok := transform(event, c)
+		if !ok {
+			continue
+		}
+		data, ok := cache[cacheKey]
+		if !ok {
+			encoded, err := json.Marshal(view)
+			if err != nil {
+				continue
+			}
+			cache[cacheKey] = encoded
+			data = encoded
 		}
 		select {
 		case c.send <- data:
@@ -108,7 +121,7 @@ func (h *hub) broadcast(event gonetwork.StreamEvent) {
 // It runs in a background goroutine started by Server.Start().
 func (s *Server) startEventFan() {
 	for event := range s.bc.Events {
-		s.wsHub.broadcast(event)
+		s.wsHub.broadcast(event, s.redactEventForClient)
 	}
 }
 
@@ -145,8 +158,11 @@ func (s *Server) handleStream(w http.ResponseWriter, r *http.Request) {
 	}
 
 	client := &wsClient{
-		conn: conn,
-		send: make(chan []byte, 64),
+		conn:             conn,
+		send:             make(chan []byte, 64),
+		walletKey:        walletKey,
+		isAdmin:          len(s.adminWalletKeys) == 0 || s.adminWalletKeys[walletKey],
+		isComplianceRead: len(s.adminWalletKeys) == 0 || s.adminWalletKeys[walletKey] || s.complianceReadWalletKeys[walletKey],
 	}
 	s.wsHub.register(client)
 	defer s.wsHub.unregister(client)

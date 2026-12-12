@@ -54,6 +54,7 @@ type DealAnchor struct {
 	DealID                string                 `json:"deal_id"`
 	AnchorWalletKey       string                 `json:"anchor_wallet_key"`
 	CommitmentAmount      float64                `json:"commitment_amount"`
+	Envelope              *RFQEnvelope           `json:"envelope,omitempty"`
 	Currency              string                 `json:"currency"`
 	CommittedAt           int64                  `json:"committed_at"`
 	CredentialAttestation *CredentialAttestation `json:"credential_attestation,omitempty"`
@@ -63,12 +64,31 @@ type DealAnchor struct {
 // DealCommitment is an individual co-investor's subscription intent.
 // It becomes binding once the deal moves to DealStatusLive.
 type DealCommitment struct {
-	DealID           string  `json:"deal_id"`
-	InvestorKey      string  `json:"investor_key"`
-	CommitmentAmount float64 `json:"commitment_amount"`
-	Currency         string  `json:"currency"`
-	CommittedAt      int64   `json:"committed_at"`
-	Signature        []byte  `json:"-"`
+	DealID           string       `json:"deal_id"`
+	InvestorKey      string       `json:"investor_key"`
+	CommitmentAmount float64      `json:"commitment_amount"`
+	Envelope         *RFQEnvelope `json:"envelope,omitempty"`
+	Currency         string       `json:"currency"`
+	CommittedAt      int64        `json:"committed_at"`
+	Signature        []byte       `json:"-"`
+}
+
+func (a DealAnchor) MarshalJSON() ([]byte, error) {
+	type alias DealAnchor
+	copy := alias(a)
+	if copy.Envelope != nil {
+		copy.CommitmentAmount = 0
+	}
+	return json.Marshal(copy)
+}
+
+func (c DealCommitment) MarshalJSON() ([]byte, error) {
+	type alias DealCommitment
+	copy := alias(c)
+	if copy.Envelope != nil {
+		copy.CommitmentAmount = 0
+	}
+	return json.Marshal(copy)
 }
 
 // ---------------------------------------------------------------------------
@@ -227,6 +247,7 @@ func NewDealCommitment(
 func (c *DealCommitment) verifyCommitmentSignature(pubKey *PublicKey) bool {
 	copy := *c
 	copy.Signature = nil
+	copy.Envelope = nil
 	data, err := json.Marshal(copy)
 	if err != nil {
 		return false
@@ -326,6 +347,55 @@ func (d *Deal) TotalCommitted() float64 {
 // the TargetRaiseAmount.
 func (d *Deal) IsOversubscribed() bool {
 	return d.TotalCommitted() >= d.TargetRaiseAmount
+}
+
+// ---------------------------------------------------------------------------
+// Privacy-preserving views (Privacy Layer Implementation Plan, Phase A1)
+// ---------------------------------------------------------------------------
+
+// DealSummary is the redacted view of a Deal returned to callers who are not
+// a participant (issuer, anchor, or co-investor) and are not an admin. It
+// exposes only the asset/status/target terms — no anchor or co-investor
+// identities or commitment amounts.
+type DealSummary struct {
+	ID                string     `json:"id"`
+	AssetID           string     `json:"asset_id"`
+	Status            DealStatus `json:"status"`
+	TargetRaiseAmount float64    `json:"target_amount"`
+	MinAnchorFraction float64    `json:"min_anchor_fraction"`
+	AnchorDeadlineAt  int64      `json:"closes_at"`
+}
+
+// Summary returns the redacted DealSummary view of d.
+func (d *Deal) Summary() DealSummary {
+	return DealSummary{
+		ID:                d.ID,
+		AssetID:           d.AssetID,
+		Status:            d.Status,
+		TargetRaiseAmount: d.TargetRaiseAmount,
+		MinAnchorFraction: d.MinAnchorFraction,
+		AnchorDeadlineAt:  d.AnchorDeadlineAt,
+	}
+}
+
+// HasParticipant returns true if walletKey is the deal's issuer, its anchor,
+// or one of its co-investors.
+func (d *Deal) HasParticipant(walletKey string) bool {
+	if d == nil || walletKey == "" {
+		return false
+	}
+	if d.IssuerKey == walletKey {
+		return true
+	}
+	if d.Anchor != nil && d.Anchor.AnchorWalletKey == walletKey {
+		return true
+	}
+	for _, ci := range d.CoInvestors {
+		if ci != nil && ci.InvestorKey == walletKey {
+			return true
+		}
+	}
+	return false
 }
 
 // CheckAnchorDeadline evaluates whether the anchor deadline has passed without

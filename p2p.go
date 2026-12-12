@@ -129,6 +129,10 @@ type AllowlistGater struct {
 	mu          sync.RWMutex
 	allowed     map[peer.ID]struct{}
 	registryKey *PublicKey
+	// encryptionKeys optionally maps an admitted peer to its X25519 encryption
+	// public key (Phase C1), populated via AllowPeerWithEncryptionKey /
+	// LoadPeerManifest when a manifest entry includes encryption_pubkey.
+	encryptionKeys map[peer.ID][32]byte
 }
 
 // NewAllowlistGater creates a gater bound to the given registry public key.
@@ -173,6 +177,63 @@ func (g *AllowlistGater) RevokePeer(id peer.ID, sig []byte) error {
 	return nil
 }
 
+// allowlistSigningPayload returns the canonical byte payload signed by the
+// registry key for a peer manifest entry that includes an encryption public
+// key: the peer.ID's raw bytes followed directly by the 32 raw encryption
+// public key bytes (no delimiter — lengths are fixed/unambiguous). Entries
+// without an encryption key continue to sign []byte(id) alone (see AllowPeer/
+// RevokePeer above), preserving compatibility with existing manifests and
+// signing tooling that predates Phase C1.
+func allowlistSigningPayload(id peer.ID, encryptionPubKey [32]byte) []byte {
+	payload := make([]byte, 0, len(id)+32)
+	payload = append(payload, []byte(id)...)
+	payload = append(payload, encryptionPubKey[:]...)
+	return payload
+}
+
+// AllowPeerWithEncryptionKey admits a peer exactly like AllowPeer, additionally
+// recording its X25519 encryption public key (Phase C1). sig must equal
+// Sign(SHA3-256(allowlistSigningPayload(id, encryptionPubKey))) — binding the
+// encryption key to the same registry signature as the peer ID, so a
+// signature cannot be replayed with a substituted encryption key.
+func (g *AllowlistGater) AllowPeerWithEncryptionKey(id peer.ID, encryptionPubKey [32]byte, sig []byte) error {
+	if g.registryKey == nil {
+		return fmt.Errorf("allowlist: registry key not configured")
+	}
+	hash := sha3.Sum256(allowlistSigningPayload(id, encryptionPubKey))
+	s := &Signature{value: sig}
+	if !s.Verify(g.registryKey, hash[:]) {
+		return fmt.Errorf("allowlist: invalid registry signature for peer %s", id)
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.allowed[id] = struct{}{}
+	if g.encryptionKeys == nil {
+		g.encryptionKeys = make(map[peer.ID][32]byte)
+	}
+	g.encryptionKeys[id] = encryptionPubKey
+	return nil
+}
+
+// DelegateEncryptionKey returns the X25519 encryption public key registered
+// for delegateID (a libp2p peer ID string), as populated via
+// AllowPeerWithEncryptionKey / LoadPeerManifest. Returns an error if
+// delegateID is not a valid peer ID or has no encryption key on file.
+func DelegateEncryptionKey(gater *AllowlistGater, delegateID string) (*[32]byte, error) {
+	pid, err := peer.Decode(delegateID)
+	if err != nil {
+		return nil, fmt.Errorf("DelegateEncryptionKey: invalid peer ID %q: %w", delegateID, err)
+	}
+	gater.mu.RLock()
+	defer gater.mu.RUnlock()
+	key, ok := gater.encryptionKeys[pid]
+	if !ok {
+		return nil, fmt.Errorf("DelegateEncryptionKey: no encryption key registered for peer %s", delegateID)
+	}
+	cp := key
+	return &cp, nil
+}
+
 // LoadPeerManifest reads a JSON file at path of the form:
 //
 //	[{"peer_id":"12D3KooW...","signature":"<hex>"},...]
@@ -182,6 +243,14 @@ func (g *AllowlistGater) RevokePeer(id peer.ID, sig []byte) error {
 // with a warning; the first file-level error (open, parse) is fatal and returned.
 // Call this before the node begins accepting connections so the allowlist is
 // populated prior to any incoming handshake.
+//
+// An entry may optionally include "encryption_pubkey" (hex-encoded 32-byte
+// X25519 public key, Phase C1) — when present, the signature must instead
+// equal Sign(SHA3-256(allowlistSigningPayload(peer_id, encryption_pubkey)))
+// (see AllowPeerWithEncryptionKey), and the key becomes retrievable via
+// DelegateEncryptionKey. Entries without encryption_pubkey are handled exactly
+// as before (AllowPeer, signature over peer_id alone) — fully backward
+// compatible with manifests generated before Phase C1.
 func LoadPeerManifest(path string, gater *AllowlistGater) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -190,8 +259,9 @@ func LoadPeerManifest(path string, gater *AllowlistGater) error {
 	defer f.Close()
 
 	var entries []struct {
-		PeerID    string `json:"peer_id"`
-		Signature string `json:"signature"`
+		PeerID           string `json:"peer_id"`
+		Signature        string `json:"signature"`
+		EncryptionPubKey string `json:"encryption_pubkey,omitempty"`
 	}
 	if err := json.NewDecoder(f).Decode(&entries); err != nil {
 		return fmt.Errorf("LoadPeerManifest: cannot parse %q: %w", path, err)
@@ -208,7 +278,23 @@ func LoadPeerManifest(path string, gater *AllowlistGater) error {
 			log.Printf("LoadPeerManifest: skipping peer %q — invalid signature hex: %v", e.PeerID, err)
 			continue
 		}
-		if err := gater.AllowPeer(pid, sigBytes); err != nil {
+		if e.EncryptionPubKey == "" {
+			if err := gater.AllowPeer(pid, sigBytes); err != nil {
+				log.Printf("LoadPeerManifest: skipping peer %q — %v", e.PeerID, err)
+			}
+			continue
+		}
+		keyBytes, err := hex.DecodeString(e.EncryptionPubKey)
+		if err != nil {
+			log.Printf("LoadPeerManifest: skipping peer %q — invalid encryption_pubkey hex: %v", e.PeerID, err)
+			continue
+		}
+		encKey, err := EncryptionPublicKeyFromBytes(keyBytes)
+		if err != nil {
+			log.Printf("LoadPeerManifest: skipping peer %q — %v", e.PeerID, err)
+			continue
+		}
+		if err := gater.AllowPeerWithEncryptionKey(pid, *encKey, sigBytes); err != nil {
 			log.Printf("LoadPeerManifest: skipping peer %q — %v", e.PeerID, err)
 			continue
 		}

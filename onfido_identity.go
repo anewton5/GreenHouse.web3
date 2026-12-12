@@ -118,6 +118,11 @@ func (o *OnfidoIdentityRegistry) IssueClaim(walletKey string, topic ClaimTopic, 
 	return NewClaim(topic, "", walletKey, data, validForDays, o.registryKey)
 }
 
+// IssueZKEligibilityCommitment implements IdentityRegistry.
+func (o *OnfidoIdentityRegistry) IssueZKEligibilityCommitment(walletKey string, topic ClaimTopic, rawAttribute string) (string, []byte, error) {
+	return computeZKEligibilityCommitment(rawAttribute)
+}
+
 // ---------------------------------------------------------------------------
 // Onfido API integration
 // ---------------------------------------------------------------------------

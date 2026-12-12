@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -312,6 +313,15 @@ func CountJurisdictionRetailHolders(
 		}
 	}
 	return count
+}
+
+// SuppressSmallCohort returns a display-safe cohort count that preserves
+// k-anonymity for very small groups.
+func SuppressSmallCohort(count, minCohortSize int) string {
+	if count >= minCohortSize {
+		return strconv.Itoa(count)
+	}
+	return fmt.Sprintf("<%d", minCohortSize)
 }
 
 // ---------------------------------------------------------------------------

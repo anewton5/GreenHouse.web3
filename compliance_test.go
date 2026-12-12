@@ -246,3 +246,15 @@ func TestUpdateRetailCounts_ZeroBalance(t *testing.T) {
 
 	assert.Equal(t, 0, pe.RetailHoldersByJurisdiction["GB"], "zero-balance holder must not be counted")
 }
+
+func TestSuppressSmallCohort_BelowThreshold(t *testing.T) {
+	masked := SuppressSmallCohort(3, 5)
+	assert.Equal(t, "<5", masked)
+}
+
+func TestSuppressSmallCohort_AtOrAboveThreshold(t *testing.T) {
+	atThreshold := SuppressSmallCohort(5, 5)
+	aboveThreshold := SuppressSmallCohort(7, 5)
+	assert.Equal(t, "5", atThreshold)
+	assert.Equal(t, "7", aboveThreshold)
+}

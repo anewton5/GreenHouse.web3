@@ -618,11 +618,20 @@ func (at *AssetTransaction) checkCredentialEligibility(asset *Asset, credentials
 // keyed by the receiver's credential jurisdiction and calls ApplyJurisdictionRule
 // to enforce blocked asset types, ticket-size limits, and the per-jurisdiction
 // retail holder cap. Transfer only; requires bc != nil.
+//
+// receiverCred/senderCred prefer an entry in the caller-supplied credentials
+// map (so isolated test-only credential maps keep working exactly as before)
+// and fall back to EffectiveCredentialView(bc, ...) when absent, so a
+// claims-only-onboarded wallet (no legacy CredentialAttestation) is not
+// silently skipped — see PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase B0.
 func (at *AssetTransaction) checkJurisdictionRule(bc *Blockchain, asset *Asset, holdings map[string]*AssetHolding, credentials map[string]*CredentialAttestation) error {
-	if bc == nil || at.TxType != AssetTxTypeTransfer || credentials == nil {
+	if bc == nil || at.TxType != AssetTxTypeTransfer {
 		return nil
 	}
 	receiverCred := credentials[at.Tx.Receiver]
+	if receiverCred == nil {
+		receiverCred = EffectiveCredentialView(bc, at.Tx.Receiver)
+	}
 	if receiverCred == nil {
 		return nil
 	}
@@ -631,10 +640,13 @@ func (at *AssetTransaction) checkJurisdictionRule(bc *Blockchain, asset *Asset, 
 		return nil
 	}
 	senderCred := credentials[at.Tx.Sender]
+	if senderCred == nil {
+		senderCred = EffectiveCredentialView(bc, at.Tx.Sender)
+	}
 	// Live count of retail holders of this asset in the receiver's
 	// jurisdiction, so ApplyJurisdictionRule can enforce the
 	// per-jurisdiction retail cap without a caller-maintained counter.
-	currentRetailCount := CountJurisdictionRetailHolders(at.AssetID, receiverCred.Jurisdiction, holdings, credentials)
+	currentRetailCount := CountJurisdictionRetailHolders(at.AssetID, receiverCred.Jurisdiction, holdings, EffectiveCredentialsMap(bc, credentials))
 	// Use at.Tx.Amount as EUR-denominated ticket value proxy.
 	// Accurate when asset.Currency == "EUR"; for other currencies the
 	// caller should apply FX conversion before calling Validate.
@@ -654,6 +666,12 @@ func (at *AssetTransaction) checkMiFIDSuitability(bc *Blockchain, asset *Asset) 
 // checkProspectusLimits implements step 13: enforces the Prospectus Regulation
 // Art. 3(2) per-jurisdiction retail investor cap and the €8M 12-month value
 // ceiling. Transfer only; requires bc != nil.
+//
+// receiverCred prefers an entry in the caller-supplied credentials map and
+// falls back to EffectiveCredentialView(bc, ...) when absent, so a
+// claims-only-onboarded wallet is not permanently blocked from a
+// prospectus-exempt asset merely for lacking a legacy CredentialAttestation
+// (see PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase B0).
 func (at *AssetTransaction) checkProspectusLimits(bc *Blockchain, asset *Asset, credentials map[string]*CredentialAttestation) error {
 	if bc == nil || at.TxType != AssetTxTypeTransfer {
 		return nil
@@ -665,6 +683,9 @@ func (at *AssetTransaction) checkProspectusLimits(bc *Blockchain, asset *Asset, 
 	var receiverCred *CredentialAttestation
 	if credentials != nil {
 		receiverCred = credentials[at.Tx.Receiver]
+	}
+	if receiverCred == nil {
+		receiverCred = EffectiveCredentialView(bc, at.Tx.Receiver)
 	}
 	if err := CheckProspectusLimits(receiverCred, exemption); err != nil {
 		return err

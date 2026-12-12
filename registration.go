@@ -227,6 +227,16 @@ type RegistrationRecord struct {
 
 	// External KYC provider — populated when Onfido automated KYC is used.
 	OnfidoApplicantID string `json:"onfido_applicant_id,omitempty"`
+
+	// EncryptionPublicKey is the wallet's base64-encoded X25519 public key
+	// (see keys.go EncryptionKeyPair), generated client-side and submitted
+	// alongside the registration — the private half never leaves the
+	// client, matching the existing Ed25519 custody model. Used by Phase C's
+	// RFQ envelope encryption (see PRIVACY_LAYER_IMPLEMENTATION_PLAN.md
+	// Phase C1/C2) to identify this wallet as an encryption recipient once
+	// its credential is issued (commitIssuedCredential copies this value
+	// onto CredentialAttestation.EncryptionPublicKey).
+	EncryptionPublicKey string `json:"encryption_public_key,omitempty"`
 }
 
 // RedactPII returns a copy of the record with sensitive fields blanked out.

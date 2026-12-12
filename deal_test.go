@@ -2,6 +2,7 @@ package gonetwork
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -321,4 +322,57 @@ func TestCheckAnchorDeadline_NotYet(t *testing.T) {
 	failed := d.CheckAnchorDeadline()
 	assert.False(t, failed)
 	assert.Equal(t, DealStatusDraft, d.Status)
+}
+
+func TestDealCommitmentEnvelope_SuppressesSerializedAmountWithoutBreakingTotals(t *testing.T) {
+	issuer := dealTestKey(t)
+	anchorKey := dealTestKey(t)
+	reg := dealTestRegistry(t)
+	d := makeDeal(t, issuer, 500_000, 0.20, 30)
+	credential := issueCredential(t, reg, pubKeyB64(anchorKey), InvestorClassProfessional, 365)
+	anchor, err := NewDealAnchor(anchorKey, d.ID, 100_000, "EUR", credential)
+	require.NoError(t, err)
+	require.NoError(t, d.AttachAnchor(anchor, anchorKey.Public(), nil))
+
+	recipient, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var recipientPub [32]byte
+	copy(recipientPub[:], recipient.PublicBytes())
+	anchor.Envelope, err = SealDealCommitmentAmount(anchor.CommitmentAmount, [][32]byte{recipientPub})
+	require.NoError(t, err)
+
+	encoded, err := json.Marshal(d)
+	require.NoError(t, err)
+	var wire struct {
+		Anchor struct {
+			CommitmentAmount float64      `json:"commitment_amount"`
+			Envelope         *RFQEnvelope `json:"envelope"`
+		} `json:"anchor"`
+	}
+	require.NoError(t, json.Unmarshal(encoded, &wire))
+	assert.Zero(t, wire.Anchor.CommitmentAmount)
+	assert.NotNil(t, wire.Anchor.Envelope)
+	assert.InDelta(t, 100_000.0, d.TotalCommitted(), 1e-9)
+	assert.True(t, anchor.verifyAnchorSignature(anchorKey.Public()))
+}
+
+func TestRecipientPubKeysForDeal_CollectsParticipantsDelegatesAndNode(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+	participantKey, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	delegateKey, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	nodeKey, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var participantPub, delegatePub, nodePub [32]byte
+	copy(participantPub[:], participantKey.PublicBytes())
+	copy(delegatePub[:], delegateKey.PublicBytes())
+	copy(nodePub[:], nodeKey.PublicBytes())
+	seedEncryptionKeyForWallet(t, bc, "participant", participantPub)
+	bc.Delegates = []Node{{EncryptionPublicKey: delegatePub}}
+	bc.NodeEncryptionKeyPair = nodeKey
+
+	recipients, err := bc.RecipientPubKeysForDeal("participant")
+	require.NoError(t, err)
+	assert.ElementsMatch(t, [][32]byte{participantPub, delegatePub, nodePub}, recipients)
 }

@@ -369,3 +369,106 @@ func (ob *OrderBook) MatchOrders(assetID string, currency string) ([]Trade, []*A
 
 	return trades, assetTxs, nil
 }
+
+// ---------------------------------------------------------------------------
+// Privacy-preserving views (Privacy Layer Implementation Plan, Phase A1)
+// ---------------------------------------------------------------------------
+
+// DepthLevel is one aggregated price level in a redacted order book view: the
+// total remaining quantity resting at Price and how many distinct orders make
+// it up. It carries no order ID or PlacedBy wallet key.
+type DepthLevel struct {
+	Price         float64 `json:"price"`
+	TotalQuantity float64 `json:"total_quantity"`
+	OrderCount    int     `json:"order_count"`
+}
+
+// OrderBookDepth is the redacted view of an OrderBook returned to callers who
+// are not a participant in the book (see (*OrderBook).HasParticipant) and are
+// not an admin — aggregated price/quantity levels only, no owner identities.
+type OrderBookDepth struct {
+	AssetID string       `json:"asset_id"`
+	Bids    []DepthLevel `json:"bids"`
+	Asks    []DepthLevel `json:"asks"`
+}
+
+// aggregateDepth groups orders by price, summing each order's remaining
+// (unfilled) quantity and counting how many orders make up that level. The
+// input slice is assumed already sorted (as ob.Bids/ob.Asks always are); the
+// first-seen order of distinct prices is preserved in the output.
+func aggregateDepth(orders []*Order) []DepthLevel {
+	levels := make(map[float64]*DepthLevel)
+	var prices []float64
+	for _, o := range orders {
+		if o == nil {
+			continue
+		}
+		lvl, ok := levels[o.Price]
+		if !ok {
+			lvl = &DepthLevel{Price: o.Price}
+			levels[o.Price] = lvl
+			prices = append(prices, o.Price)
+		}
+		lvl.TotalQuantity += o.Remaining()
+		lvl.OrderCount++
+	}
+	out := make([]DepthLevel, 0, len(prices))
+	for _, p := range prices {
+		out = append(out, *levels[p])
+	}
+	return out
+}
+
+// AggregatedDepth returns a redacted view of the order book: price/quantity
+// levels only, with no order IDs or PlacedBy wallet keys exposed. Used to
+// respond to callers who are not a participant in this book and are not an
+// admin (see api/handlers.go handleGetOrderBook).
+func (ob *OrderBook) AggregatedDepth() OrderBookDepth {
+	return OrderBookDepth{
+		AssetID: ob.AssetID,
+		Bids:    aggregateDepth(ob.Bids),
+		Asks:    aggregateDepth(ob.Asks),
+	}
+}
+
+// HasParticipant returns true if walletKey placed at least one resting order
+// (bid or ask) in this book.
+func (ob *OrderBook) HasParticipant(walletKey string) bool {
+	if ob == nil || walletKey == "" {
+		return false
+	}
+	for _, o := range ob.Bids {
+		if o != nil && o.PlacedBy == walletKey {
+			return true
+		}
+	}
+	for _, o := range ob.Asks {
+		if o != nil && o.PlacedBy == walletKey {
+			return true
+		}
+	}
+	return false
+}
+
+// TradeTapeEntry is the redacted view of a Trade returned to callers who are
+// not one of the trade's counterparties and are not an admin: price/quantity
+// only, no BuyerID/SellerID/order-ID linkage.
+type TradeTapeEntry struct {
+	AssetID    string  `json:"asset_id"`
+	Price      float64 `json:"price"`
+	Quantity   float64 `json:"quantity"`
+	Currency   string  `json:"currency"`
+	ExecutedAt int64   `json:"executed_at"`
+}
+
+// RedactTrade strips counterparty and order-ID fields from a Trade, leaving
+// only the public tape-level facts (asset, price, quantity, currency, time).
+func RedactTrade(t Trade) TradeTapeEntry {
+	return TradeTapeEntry{
+		AssetID:    t.AssetID,
+		Price:      t.Price,
+		Quantity:   t.Quantity,
+		Currency:   t.Currency,
+		ExecutedAt: t.ExecutedAt,
+	}
+}

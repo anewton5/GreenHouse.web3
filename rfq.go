@@ -31,6 +31,12 @@ type RFQRequest struct {
 	Status       RFQRequestStatus `json:"status"`
 	CreatedAt    int64            `json:"created_at"`
 	Signature    []byte           `json:"-"`
+	// Envelope, when non-nil (Phase C2/C3), carries Quantity/LimitPrice
+	// encrypted for the requester + designated market makers for AssetID +
+	// the current dBFT delegate set (see RecipientPubKeysForRFQ). Quantity/
+	// LimitPrice above are left zero-valued once Envelope != nil, so
+	// BroadcastBlock's json.Marshal never carries plaintext for these fields.
+	Envelope *RFQEnvelope `json:"envelope,omitempty"`
 }
 
 type RFQQuoteStatus string
@@ -52,6 +58,11 @@ type RFQQuote struct {
 	Status    RFQQuoteStatus `json:"status"`
 	CreatedAt int64          `json:"created_at"`
 	Signature []byte         `json:"-"`
+	// Envelope, when non-nil (Phase C2/C3), carries Price/Quantity encrypted
+	// for the underlying request's requester + designated market makers for
+	// its asset + the current dBFT delegate set (see RecipientPubKeysForRFQ).
+	// Price/Quantity above are left zero-valued once Envelope != nil.
+	Envelope *RFQEnvelope `json:"envelope,omitempty"`
 }
 
 type RFQTransactionAction string
@@ -219,7 +230,7 @@ func (bc *Blockchain) ValidateRFQAcceptCompliance(buyerKey, sellerKey string, as
 	if asset == nil {
 		return fmt.Errorf("asset is nil")
 	}
-	buyerCred := bc.Credentials[buyerKey]
+	buyerCred := EffectiveCredentialView(bc, buyerKey)
 	if buyerCred != nil && buyerCred.ExpiresAt > 0 && time.Now().Unix() > buyerCred.ExpiresAt {
 		return fmt.Errorf("buyer KYC credential has expired (expired at unix %d): re-KYC required", buyerCred.ExpiresAt)
 	}
@@ -233,7 +244,7 @@ func (bc *Blockchain) ValidateRFQAcceptCompliance(buyerKey, sellerKey string, as
 	}
 	if buyerCred != nil {
 		if rule, hasRule := bc.JurisdictionRules[buyerCred.Jurisdiction]; hasRule {
-			currentRetailCount := CountJurisdictionRetailHolders(asset.ID, buyerCred.Jurisdiction, bc.Holdings, bc.Credentials)
+			currentRetailCount := CountJurisdictionRetailHolders(asset.ID, buyerCred.Jurisdiction, bc.Holdings, EffectiveCredentialsMap(bc, bc.Credentials))
 			if err := ApplyJurisdictionRule(rule, nil, buyerCred, asset, 0, currentRetailCount); err != nil {
 				return err
 			}
@@ -271,4 +282,174 @@ func (bc *Blockchain) ValidateRFQAcceptCompliance(buyerKey, sellerKey string, as
 
 func encodeStdBase64(raw []byte) string {
 	return base64.StdEncoding.EncodeToString(raw)
+}
+
+// ---------------------------------------------------------------------------
+// RFQ envelope encryption wiring — Phase C3
+// ---------------------------------------------------------------------------
+
+// RecipientPubKeysForRFQ collects the X25519 encryption public keys of every
+// party entitled to decrypt an RFQ's sensitive fields (Phase C2/C3/C4): the
+// requester, every designated market maker currently registered for
+// assetID, every current dBFT delegate, and this node's own key (see
+// bc.NodeEncryptionKeyPair below). Encryption public keys are resolved from
+// bc.Credentials first, falling back to bc.RegistrationRegistry for wallets
+// whose credential hasn't been issued
+// yet. Duplicate keys are collapsed to a single entry.
+//
+// bc.Mu must be held (at least RLock) by the caller — this reads
+// bc.Credentials, bc.RegistrationRegistry, bc.MarketMakerRegistry, and
+// bc.Delegates.
+//
+// Returns an error if no recipient with a configured encryption public key
+// can be found (e.g. no wallet involved has ever submitted one) — callers
+// should decide whether to treat that as fatal or fall back to plaintext for
+// backward compatibility with wallets onboarded before Phase C1.
+func (bc *Blockchain) RecipientPubKeysForRFQ(assetID, requesterKey string) ([][32]byte, error) {
+	seen := make(map[[32]byte]struct{})
+	var out [][32]byte
+
+	add := func(walletKey string) {
+		if walletKey == "" {
+			return
+		}
+		var b64 string
+		if cred, ok := bc.Credentials[walletKey]; ok && cred != nil && cred.EncryptionPublicKey != "" {
+			b64 = cred.EncryptionPublicKey
+		} else if bc.RegistrationRegistry != nil {
+			if rec := bc.RegistrationRegistry.Get(walletKey); rec != nil {
+				b64 = rec.EncryptionPublicKey
+			}
+		}
+		if b64 == "" {
+			return
+		}
+		raw, err := base64.StdEncoding.DecodeString(b64)
+		if err != nil {
+			return
+		}
+		key, err := EncryptionPublicKeyFromBytes(raw)
+		if err != nil {
+			return
+		}
+		if _, dup := seen[*key]; dup {
+			return
+		}
+		seen[*key] = struct{}{}
+		out = append(out, *key)
+	}
+
+	add(requesterKey)
+
+	if bc.MarketMakerRegistry != nil {
+		for _, agreement := range bc.MarketMakerRegistry.ActiveAgreementsFor(assetID) {
+			if agreement != nil {
+				add(agreement.DealerKey)
+			}
+		}
+	}
+
+	var zero [32]byte
+	for _, delegate := range bc.Delegates {
+		if delegate.EncryptionPublicKey == zero {
+			continue
+		}
+		if _, dup := seen[delegate.EncryptionPublicKey]; dup {
+			continue
+		}
+		seen[delegate.EncryptionPublicKey] = struct{}{}
+		out = append(out, delegate.EncryptionPublicKey)
+	}
+
+	// Always include this node's own key (Phase C4): the requester's own
+	// recipient slot is sealed to a public key whose private half never
+	// leaves the client (see keys.go), so this serving node can never open
+	// it on the requester's behalf. Without its own slot, a node that is
+	// neither a delegate nor a designated dealer for assetID could seal an
+	// envelope it can then never decrypt again — including for its own
+	// later HTTP list responses to the very requester it served.
+	if bc.NodeEncryptionKeyPair != nil {
+		var nodePub [32]byte
+		copy(nodePub[:], bc.NodeEncryptionKeyPair.PublicBytes())
+		if _, dup := seen[nodePub]; !dup {
+			seen[nodePub] = struct{}{}
+			out = append(out, nodePub)
+		}
+	}
+
+	if len(out) == 0 {
+		return nil, fmt.Errorf("RecipientPubKeysForRFQ: no recipient with a configured encryption public key found for asset %s", assetID)
+	}
+	return out, nil
+}
+
+// RecipientPubKeysForDeal returns keys for deal participants, delegates, and this serving node.
+func (bc *Blockchain) RecipientPubKeysForDeal(walletKeys ...string) ([][32]byte, error) {
+	seen := make(map[[32]byte]struct{})
+	var out [][32]byte
+	addWallet := func(walletKey string) {
+		var encoded string
+		if cred := bc.Credentials[walletKey]; cred != nil {
+			encoded = cred.EncryptionPublicKey
+		}
+		if encoded == "" && bc.RegistrationRegistry != nil {
+			if record := bc.RegistrationRegistry.Get(walletKey); record != nil {
+				encoded = record.EncryptionPublicKey
+			}
+		}
+		raw, err := base64.StdEncoding.DecodeString(encoded)
+		if err != nil {
+			return
+		}
+		key, err := EncryptionPublicKeyFromBytes(raw)
+		if err != nil {
+			return
+		}
+		if _, exists := seen[*key]; !exists {
+			seen[*key] = struct{}{}
+			out = append(out, *key)
+		}
+	}
+	for _, walletKey := range walletKeys {
+		addWallet(walletKey)
+	}
+	var zero [32]byte
+	for _, delegate := range bc.Delegates {
+		if delegate.EncryptionPublicKey == zero {
+			continue
+		}
+		if _, exists := seen[delegate.EncryptionPublicKey]; !exists {
+			seen[delegate.EncryptionPublicKey] = struct{}{}
+			out = append(out, delegate.EncryptionPublicKey)
+		}
+	}
+	if bc.NodeEncryptionKeyPair != nil {
+		var nodeKey [32]byte
+		copy(nodeKey[:], bc.NodeEncryptionKeyPair.PublicBytes())
+		if _, exists := seen[nodeKey]; !exists {
+			out = append(out, nodeKey)
+		}
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("RecipientPubKeysForDeal: no recipient with a configured encryption public key found")
+	}
+	return out, nil
+}
+
+// tryOpenRFQEnvelope decrypts env using bc's own NodeEncryptionKeyPair.
+// Returns an error (never panics) when bc has no encryption key configured
+// or is not a recipient of env — callers must treat that as "this node
+// cannot see the plaintext for this entry," not a validation failure (see
+// PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase C3 point 5: non-delegate
+// observers are expected to fail here).
+func (bc *Blockchain) tryOpenRFQEnvelope(env *RFQEnvelope) (*RFQSensitiveFields, error) {
+	if env == nil {
+		return nil, fmt.Errorf("tryOpenRFQEnvelope: envelope is nil")
+	}
+	if bc.NodeEncryptionKeyPair == nil {
+		return nil, fmt.Errorf("tryOpenRFQEnvelope: node has no encryption key configured")
+	}
+	var pub [32]byte
+	copy(pub[:], bc.NodeEncryptionKeyPair.PublicBytes())
+	return OpenRFQFields(env, pub, bc.NodeEncryptionKeyPair.priv)
 }

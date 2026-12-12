@@ -30,6 +30,15 @@ func TestOperatorRegistry_NilRegistryKey(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestIssueZKEligibilityCommitment_OperatorRegistry(t *testing.T) {
+	reg := newTestOperatorRegistry(t)
+
+	commitment, salt, err := reg.IssueZKEligibilityCommitment("wallet-1", ClaimTopicJurisdictionResident, "DE")
+	require.NoError(t, err)
+	assert.NotEmpty(t, commitment)
+	assert.Len(t, salt, 32)
+}
+
 // TestOperatorRegistry_RequestKYC checks that a submitted request appears in
 // the pending queue.
 func TestOperatorRegistry_RequestKYC(t *testing.T) {

@@ -281,6 +281,9 @@ type Blockchain struct {
 	ProspectusExemptions   map[string]*ProspectusExemption   // assetID → exemption
 	SuitabilityAssessments map[string]*SuitabilityAssessment // walletKey:assetID → assessment
 	JurisdictionRules      map[string]*JurisdictionRule      // countryCode → rule
+	// MinCohortSize is the k-anonymity suppression threshold for any surfaced
+	// cohort counts (guard rail for future aggregate endpoints).
+	MinCohortSize int
 
 	// Phase 2: FiDA Reporting
 	CostBasisTracker *CostBasisTracker
@@ -403,6 +406,14 @@ type Blockchain struct {
 	// a valid registry signature. When nil the gater operates in open mode
 	// (development/test). Required in production (enforced by productionReadinessError).
 	NetworkRegistryKey *PublicKey `json:"-"`
+
+	// NodeEncryptionKeyPair is this node's own X25519 keypair (Phase C1/C3),
+	// used to decrypt RFQEnvelopes addressed to it as a delegate or an
+	// API-serving node with a recipient key. Nil means this node cannot
+	// decrypt any RFQ envelope — the expected state for a non-delegate
+	// observer, or a delegate that hasn't been configured with an encryption
+	// key yet (see PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase C3 point 5).
+	NodeEncryptionKeyPair *EncryptionKeyPair `json:"-"`
 }
 
 // ---------------------------------------------------------------------------
@@ -1115,6 +1126,17 @@ func (bc *Blockchain) applyRFQRequest(rtx RFQTransaction) {
 	if req.Status == "" {
 		req.Status = RFQRequestStatusOpen
 	}
+	// Phase C3: recover Quantity/LimitPrice from the envelope if this node is
+	// a recipient (requester/designated dealer/delegate). Non-recipients
+	// (including non-delegate observers) cannot decrypt — req.Quantity/
+	// LimitPrice simply remain zero-valued, matching what the broadcast
+	// ledger payload itself carries for them.
+	if req.Envelope != nil {
+		if fields, err := bc.tryOpenRFQEnvelope(req.Envelope); err == nil {
+			req.Quantity = fields.Quantity
+			req.LimitPrice = fields.LimitPrice
+		}
+	}
 	bc.RFQRequests[req.ID] = &req
 	bc.emitEvent(EventRFQRequestCreated, map[string]any{
 		"request_id":  req.ID,
@@ -1146,6 +1168,14 @@ func (bc *Blockchain) applyRFQQuote(rtx RFQTransaction) {
 	}
 	if quote.Status == "" {
 		quote.Status = RFQQuoteStatusActive
+	}
+	// Phase C3: recover Price/Quantity from the envelope if this node is a
+	// recipient. See applyRFQRequest above for the non-recipient rationale.
+	if quote.Envelope != nil {
+		if fields, err := bc.tryOpenRFQEnvelope(quote.Envelope); err == nil {
+			quote.Price = fields.Price
+			quote.Quantity = fields.Quantity
+		}
 	}
 	bc.RFQQuotes[quote.RequestID] = append(bc.RFQQuotes[quote.RequestID], &quote)
 	if req.Status == RFQRequestStatusOpen {
@@ -1469,8 +1499,13 @@ func (bc *Blockchain) runMatchingEngine() {
 // updateProspectusThresholds refreshes prospectus retail-holder counts and
 // emits threshold warnings.
 func (bc *Blockchain) updateProspectusThresholds() {
+	// EffectiveCredentialsMap supplements bc.Credentials with synthesized
+	// views for claims-only-onboarded holders so UpdateRetailCounts (which
+	// keys exclusively off *CredentialAttestation) doesn't under-count them
+	// — see PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase B0.
+	effectiveCreds := EffectiveCredentialsMap(bc, bc.Credentials)
 	for _, pe := range bc.ProspectusExemptions {
-		UpdateRetailCounts(pe, bc.Holdings, bc.Credentials)
+		UpdateRetailCounts(pe, bc.Holdings, effectiveCreds)
 	}
 	CheckProspectusThresholds(bc, bc.ProspectusExemptions)
 }
@@ -2808,9 +2843,25 @@ func (bc *Blockchain) catchUpBlock(block *Block) {
 		switch rtx.Action {
 		case RFQActionRequest:
 			req := rtx.Request
+			// Phase C3: recover Quantity/LimitPrice from the envelope if this
+			// node is a recipient, mirroring applyRFQRequest's live path.
+			if req.Envelope != nil {
+				if fields, err := bc.tryOpenRFQEnvelope(req.Envelope); err == nil {
+					req.Quantity = fields.Quantity
+					req.LimitPrice = fields.LimitPrice
+				}
+			}
 			bc.RFQRequests[req.ID] = &req
 		case RFQActionQuote:
 			quote := rtx.Quote
+			// Phase C3: recover Price/Quantity from the envelope if this
+			// node is a recipient, mirroring applyRFQQuote's live path.
+			if quote.Envelope != nil {
+				if fields, err := bc.tryOpenRFQEnvelope(quote.Envelope); err == nil {
+					quote.Price = fields.Price
+					quote.Quantity = fields.Quantity
+				}
+			}
 			bc.RFQQuotes[quote.RequestID] = append(bc.RFQQuotes[quote.RequestID], &quote)
 		case RFQActionCancel:
 			if req := bc.RFQRequests[rtx.Request.ID]; req != nil {
@@ -2965,6 +3016,7 @@ func NewBlockchain(ctx context.Context, topicName string) *Blockchain {
 		CommittedTxHashes:         make(map[string]struct{}),
 		consensusModeRejectByPath: make(map[string]uint64),
 		duplicateTxRejectByReason: make(map[string]uint64),
+		MinCohortSize:             5,
 	}
 
 	consensusMode, err := resolveConsensusMode(os.Getenv("GREENHOUSE_CONSENSUS_MODE"), os.Getenv("GH_ENV") == "production")

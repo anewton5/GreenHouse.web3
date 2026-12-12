@@ -99,6 +99,15 @@ func TestOnfidoRegistry_Constructor_NilKey_Error(t *testing.T) {
 	assert.Error(t, err)
 }
 
+func TestIssueZKEligibilityCommitment_OnfidoRegistry(t *testing.T) {
+	reg := newTestOnfidoRegistry(t, "")
+
+	commitment, salt, err := reg.IssueZKEligibilityCommitment("wallet-1", ClaimTopicAMLClear, "clear")
+	require.NoError(t, err)
+	assert.NotEmpty(t, commitment)
+	assert.Len(t, salt, 32)
+}
+
 // ---------------------------------------------------------------------------
 // IssueCredential / VerifyCredential / RegistryPublicKey
 // ---------------------------------------------------------------------------

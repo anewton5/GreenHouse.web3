@@ -65,9 +65,17 @@ type Server struct {
 
 	// wsHub fans blockchain events out to all connected WebSocket clients.
 	wsHub *hub
+	// eventRedactors applies per-client payload redaction before wsHub fan-out.
+	eventRedactors map[string]EventRedactor
+	// walletRateLimiter enforces per-wallet limits on sensitive compliance and
+	// reporting endpoint groups.
+	walletRateLimiter *rateLimiter
 
 	// adminWalletKeys is the set of wallet public keys permitted to call /admin/* routes.
 	adminWalletKeys map[string]bool
+	// complianceReadWalletKeys is the set of wallet public keys permitted to
+	// read compliance data (SAR/STOR/insider lists) without admin mutation rights.
+	complianceReadWalletKeys map[string]bool
 
 	allowedOrigins map[string]struct{}
 }
@@ -92,6 +100,19 @@ type refreshTokenRecord struct {
 // variable must be set; in development any authenticated wallet may call
 // admin routes.
 func NewServer(bc *gonetwork.Blockchain, listenAddr string) *Server {
+	adminKeys := parseWalletKeySetEnv("GREENHOUSE_ADMIN_WALLET_KEYS")
+	complianceReadKeys := parseWalletKeySetEnv("GREENHOUSE_COMPLIANCE_READ_WALLET_KEYS")
+	return NewServerWithWalletKeys(bc, listenAddr, adminKeys, complianceReadKeys)
+}
+
+// NewServerWithWalletKeys creates an API server for the given Blockchain using
+// explicit admin/compliance-read wallet allowlists.
+func NewServerWithWalletKeys(
+	bc *gonetwork.Blockchain,
+	listenAddr string,
+	adminWalletKeys map[string]bool,
+	complianceReadWalletKeys map[string]bool,
+) *Server {
 	// JWT secret loading (H-4).
 	var secret []byte
 	if raw := os.Getenv("GREENHOUSE_JWT_SECRET"); raw != "" {
@@ -110,33 +131,49 @@ func NewServer(bc *gonetwork.Blockchain, listenAddr string) *Server {
 		}
 	}
 
-	// Admin wallet key loading (H-3).
-	adminKeys := make(map[string]bool)
-	for _, k := range strings.Split(os.Getenv("GREENHOUSE_ADMIN_WALLET_KEYS"), ",") {
-		k = strings.TrimSpace(k)
-		if k != "" {
-			adminKeys[k] = true
-		}
-	}
-	if len(adminKeys) == 0 && os.Getenv("GH_ENV") == "production" {
+	if len(adminWalletKeys) == 0 && os.Getenv("GH_ENV") == "production" {
 		panic("GREENHOUSE_ADMIN_WALLET_KEYS must be set in production (H-3)")
 	}
 
 	s := &Server{
-		bc:              bc,
-		jwtSecret:       secret,
-		listenAddr:      listenAddr,
-		challenges:      make(map[string]challengeRecord),
-		refreshTokens:   make(map[string]refreshTokenRecord),
-		RegRegistry:     gonetwork.NewRegistrationRegistry(),
-		EntityRegistry:  gonetwork.NewEntityRegistry(),
-		adminWalletKeys: adminKeys,
-		wsHub:           newHub(),
+		bc:                       bc,
+		jwtSecret:                secret,
+		listenAddr:               listenAddr,
+		challenges:               make(map[string]challengeRecord),
+		refreshTokens:            make(map[string]refreshTokenRecord),
+		RegRegistry:              gonetwork.NewRegistrationRegistry(),
+		EntityRegistry:           gonetwork.NewEntityRegistry(),
+		adminWalletKeys:          copyWalletKeySet(adminWalletKeys),
+		complianceReadWalletKeys: copyWalletKeySet(complianceReadWalletKeys),
+		walletRateLimiter:        newWalletRateLimiterFromEnv(),
+		wsHub:                    newHub(),
 	}
+	s.initEventRedactors()
 	// Wire the shared registry into the blockchain so Travel Rule lookups
 	// can resolve investor PII from registration records.
 	bc.RegistrationRegistry = s.RegRegistry
 	return s
+}
+
+func parseWalletKeySetEnv(envVar string) map[string]bool {
+	out := make(map[string]bool)
+	for _, k := range strings.Split(os.Getenv(envVar), ",") {
+		k = strings.TrimSpace(k)
+		if k != "" {
+			out[k] = true
+		}
+	}
+	return out
+}
+
+func copyWalletKeySet(in map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(in))
+	for k, v := range in {
+		if k != "" && v {
+			out[k] = true
+		}
+	}
+	return out
 }
 
 // Start registers all routes, starts background goroutines, and begins serving.
@@ -189,8 +226,8 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("GET /v1/orderbook/{assetID}", s.jwt(http.HandlerFunc(s.handleGetOrderBook)))
 	mux.Handle("GET /v1/trades", s.jwt(http.HandlerFunc(s.handleListTrades)))
 	mux.Handle("GET /v1/deals", s.jwt(http.HandlerFunc(s.handleListDeals)))
-	mux.Handle("GET /v1/reporting/holdings", s.jwt(http.HandlerFunc(s.handleReportHoldings)))
-	mux.Handle("GET /v1/reporting/tax/{year}", s.jwt(http.HandlerFunc(s.handleReportTax)))
+	mux.Handle("GET /v1/reporting/holdings", s.jwt(s.rateLimit(http.HandlerFunc(s.handleReportHoldings))))
+	mux.Handle("GET /v1/reporting/tax/{year}", s.jwt(s.rateLimit(http.HandlerFunc(s.handleReportTax))))
 
 	// JWT-protected writes
 	mux.Handle("POST /v1/assets", s.jwt(http.HandlerFunc(s.handleCreateAsset)))
@@ -204,7 +241,7 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("GET /v1/kyc/status", s.jwt(http.HandlerFunc(s.handleKYCStatus)))
 
 	// Phase 2: claim-topic endpoints
-	mux.Handle("GET /v1/claims/{walletKey}", s.jwt(http.HandlerFunc(s.handleListClaims)))
+	mux.Handle("GET /v1/claims/{walletKey}", s.jwt(s.rateLimit(http.HandlerFunc(s.handleListClaims))))
 	mux.Handle("POST /v1/admin/claim-issuers", s.jwtAdmin(http.HandlerFunc(s.handleUpsertClaimIssuer)))
 
 	// Phase 3: institutional/vLEI legal-entity identity endpoints
@@ -296,10 +333,10 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/dev/state", s.handleDevState)
 	mux.HandleFunc("GET /v1/dev/stream", s.handleDevStream)
 
-	// G-09: SAR (Suspicious Activity Report) management — admin only
-	mux.Handle("GET /v1/compliance/sar", s.jwtAdmin(http.HandlerFunc(s.handleListSARs)))
-	mux.Handle("GET /v1/compliance/sar/closed", s.jwtAdmin(http.HandlerFunc(s.handleListClosedSARs)))
-	mux.Handle("POST /v1/compliance/sar/{id}/resolve", s.jwtAdmin(http.HandlerFunc(s.handleResolveSAR)))
+	// G-09: SAR (Suspicious Activity Report) management
+	mux.Handle("GET /v1/compliance/sar", s.jwtComplianceRead(s.rateLimit(http.HandlerFunc(s.handleListSARs))))
+	mux.Handle("GET /v1/compliance/sar/closed", s.jwtComplianceRead(s.rateLimit(http.HandlerFunc(s.handleListClosedSARs))))
+	mux.Handle("POST /v1/compliance/sar/{id}/resolve", s.jwtAdmin(s.rateLimit(http.HandlerFunc(s.handleResolveSAR))))
 
 	// G-10: Regulatory report log — admin read; admin write for jurisdiction rules
 	mux.Handle("GET /v1/compliance/reports", s.jwtAdmin(http.HandlerFunc(s.handleListRegulatoryReports)))
@@ -307,14 +344,14 @@ func (s *Server) Routes() http.Handler {
 	mux.Handle("POST /v1/compliance/jurisdictions", s.jwtAdmin(http.HandlerFunc(s.handleUpsertJurisdictionRule)))
 
 	// MAR Art 18: Insider list management
-	mux.Handle("GET /v1/assets/{id}/insiders", s.jwt(http.HandlerFunc(s.handleListInsiders)))
-	mux.Handle("POST /v1/assets/{id}/insiders", s.jwtAdmin(http.HandlerFunc(s.handleAddInsider)))
-	mux.Handle("DELETE /v1/assets/{id}/insiders/{recordID}", s.jwtAdmin(http.HandlerFunc(s.handleRemoveInsider)))
+	mux.Handle("GET /v1/assets/{id}/insiders", s.jwtComplianceRead(s.rateLimit(http.HandlerFunc(s.handleListInsiders))))
+	mux.Handle("POST /v1/assets/{id}/insiders", s.jwtAdmin(s.rateLimit(http.HandlerFunc(s.handleAddInsider))))
+	mux.Handle("DELETE /v1/assets/{id}/insiders/{recordID}", s.jwtAdmin(s.rateLimit(http.HandlerFunc(s.handleRemoveInsider))))
 
 	// MAR Art 16: STOR (Suspicious Transaction and Order Reports) management
-	mux.Handle("GET /v1/compliance/stor", s.jwtAdmin(http.HandlerFunc(s.handleListSTORs)))
-	mux.Handle("GET /v1/compliance/stor/closed", s.jwtAdmin(http.HandlerFunc(s.handleListClosedSTORs)))
-	mux.Handle("POST /v1/compliance/stor/{id}/resolve", s.jwtAdmin(http.HandlerFunc(s.handleResolveSTOR)))
+	mux.Handle("GET /v1/compliance/stor", s.jwtComplianceRead(s.rateLimit(http.HandlerFunc(s.handleListSTORs))))
+	mux.Handle("GET /v1/compliance/stor/closed", s.jwtComplianceRead(s.rateLimit(http.HandlerFunc(s.handleListClosedSTORs))))
+	mux.Handle("POST /v1/compliance/stor/{id}/resolve", s.jwtAdmin(s.rateLimit(http.HandlerFunc(s.handleResolveSTOR))))
 
 	// H-6: delegate vote registration — authenticated investors may assign their
 	// voting power to another registered user (or themselves for self-delegation).
@@ -484,6 +521,21 @@ func (s *Server) jwtAdmin(next http.Handler) http.Handler {
 			}
 		}
 		next.ServeHTTP(w, r)
+	}))
+}
+
+// jwtComplianceRead wraps a handler requiring a valid JWT and read access to
+// compliance datasets. Admin wallets are always allowed. In development mode
+// (no admin wallets configured), any authenticated wallet is treated as admin.
+func (s *Server) jwtComplianceRead(next http.Handler) http.Handler {
+	return s.jwt(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		walletKey := walletFromCtx(r)
+		isAdmin := len(s.adminWalletKeys) == 0 || s.adminWalletKeys[walletKey]
+		if isAdmin || s.complianceReadWalletKeys[walletKey] {
+			next.ServeHTTP(w, r)
+			return
+		}
+		writeError(w, http.StatusForbidden, "compliance read access required")
 	}))
 }
 

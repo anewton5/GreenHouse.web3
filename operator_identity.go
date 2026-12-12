@@ -141,6 +141,11 @@ func (o *OperatorIdentityRegistry) IssueClaim(walletKey string, topic ClaimTopic
 	return NewClaim(topic, "", walletKey, data, validForDays, o.registryKey)
 }
 
+// IssueZKEligibilityCommitment implements IdentityRegistry.
+func (o *OperatorIdentityRegistry) IssueZKEligibilityCommitment(walletKey string, topic ClaimTopic, rawAttribute string) (string, []byte, error) {
+	return computeZKEligibilityCommitment(rawAttribute)
+}
+
 // ListPendingRequests returns all pending KYC requests.
 // Called by GET /v1/admin/kyc/pending to populate the operator approval queue.
 func (o *OperatorIdentityRegistry) ListPendingRequests() []*PendingKYCRequest {

@@ -271,6 +271,48 @@ erroring-verifier rejection).
 
 ---
 
+## Phase 6 — Real ZK-KYC + RFQ Confidentiality — **COMPLETE**
+
+*Implemented by `PRIVACY_LAYER_IMPLEMENTATION_PLAN.md` Phases B and C; supersedes
+Phase 5's hooks-only cryptography status while preserving its additive interfaces.*
+
+1. **Done — real PLONK verifier.** Added gnark/PLONK circuits and compile/setup/prove/verify
+   wrappers under `zk/`, universal KZG SRS loading, and opt-in `PlonkClaimVerifier` wiring via
+   `GREENHOUSE_ZK_PROVIDER`, `GREENHOUSE_ZK_SRS_PATH`, and `GREENHOUSE_ZK_VK_DIR`.
+   `StubZKVerifier` remains the fail-closed development default.
+2. **Done — proof issuance and wallet binding.** Identity registries issue MiMC eligibility
+   commitments with fresh salts; commitment-only claims cannot satisfy compliance without a
+   verified proof. Proofs are bound both to their public commitment scalar and to a valid
+   on-chain claim belonging to the presenting wallet, preventing cross-wallet replay.
+3. **Done — claim-model privacy and compatibility.** `Claim.CommitmentHash` supports fully hidden
+   KYC/AML/PEP-clear attributes. Jurisdiction and investor class remain disclosed values with
+   signed provenance because numeric per-jurisdiction compliance rules require them.
+   `EffectiveCredentialView` bridges claims-only wallets into existing prospectus,
+   jurisdiction, suitability, and retail-holder calculations.
+4. **Done — dual signing/encryption keys.** Existing Ed25519 keys remain signing-only. Wallets,
+   delegates, and serving nodes use companion X25519 keys distributed through registration,
+   credentials, and the registry-signed peer manifest.
+5. **Done — RFQ envelope confidentiality.** RFQ quantity and price fields are encrypted once
+   with AES-256-GCM and the data key is sealed independently to the requester, designated market
+   makers, delegates, and serving node. Delegates decrypt at ingestion and independently run the
+   unchanged compliance checks; non-recipient observers retain only zero-valued sensitive fields.
+6. **Done — authorized HTTP views and consistency tests.** Existing requester/dealer access
+   checks remain authoritative. Serving nodes return decrypted fields when available and
+   metadata with `confidential: true` otherwise. Three-delegate replay tests prove identical
+   compliance/status outcomes, while a fourth observer proves non-recipient decryption failure.
+
+**Security boundary:** RFQ amounts are hidden from non-recipient observers, not from delegates;
+delegates must still re-run stateful AML, suitability, position-limit, and jurisdiction checks on
+plaintext. Continuous CLOB confidentiality and ZK proofs of numeric compliance predicates remain
+outside this architecture.
+
+**Verification:** `go build ./...`, `go vet ./...`, `go test ./...`, and
+`go test -race ./...` pass after Phase 6 completion on 2026-08-08. Cryptographic tests cover valid/invalid
+circuit witnesses, proof tampering/topic/key failures, wallet binding, envelope tampering,
+multi-recipient decryption, delegate consistency, and non-recipient failure.
+
+---
+
 ## Relevant Files
 
 - `identity.go`, `operator_identity.go`, `onfido_identity.go`

@@ -50,3 +50,30 @@ func TestPublicKeyFromString(t *testing.T) {
 	_, err = PublicKeyFromString(invalidPubKey)
 	assert.NoError(t, err) // This will pass because ed25519 keys are just byte slices of length 32
 }
+
+func TestGenerateEncryptionKeyPair_RoundTrip(t *testing.T) {
+	kp, err := GenerateEncryptionKeyPair()
+	assert.NoError(t, err)
+	assert.Len(t, kp.PublicBytes(), 32)
+
+	// Two independently generated keypairs must not collide.
+	kp2, err := GenerateEncryptionKeyPair()
+	assert.NoError(t, err)
+	assert.NotEqual(t, kp.PublicBytes(), kp2.PublicBytes())
+
+	// PublicBytes must round-trip through EncryptionPublicKeyFromBytes.
+	parsed, err := EncryptionPublicKeyFromBytes(kp.PublicBytes())
+	assert.NoError(t, err)
+	assert.Equal(t, kp.PublicBytes(), parsed[:])
+}
+
+func TestEncryptionPublicKeyFromBytes_InvalidLength(t *testing.T) {
+	_, err := EncryptionPublicKeyFromBytes(make([]byte, 31))
+	assert.Error(t, err)
+
+	_, err = EncryptionPublicKeyFromBytes(make([]byte, 33))
+	assert.Error(t, err)
+
+	_, err = EncryptionPublicKeyFromBytes(nil)
+	assert.Error(t, err)
+}

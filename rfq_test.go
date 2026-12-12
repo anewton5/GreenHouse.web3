@@ -33,6 +33,52 @@ func seedDesignatedMarketMaker(t *testing.T, bc *Blockchain, assetID string, dea
 	return dealerKeyStr
 }
 
+// TestValidateRFQAcceptCompliance_JurisdictionRuleAppliesToClaimsOnlyBuyer is
+// a regression test for the silent-skip bug identified in
+// PRIVACY_LAYER_IMPLEMENTATION_PLAN.md Phase B0:
+// ValidateRFQAcceptCompliance's jurisdiction-rule enforcement used to only
+// fire `if buyerCred != nil`, which was always false for a ZK-only-onboarded
+// buyer (no legacy CredentialAttestation). This asserts ApplyJurisdictionRule
+// now fires and can block a claims-only buyer exactly as it would a
+// legacy-credentialed one.
+func TestValidateRFQAcceptCompliance_JurisdictionRuleAppliesToClaimsOnlyBuyer(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+
+	// Block AssetTypeEquity in jurisdiction "XY" — a plain, non-complex asset
+	// type so MiFID II suitability never blocks this test independently of
+	// the jurisdiction check under test.
+	bc.JurisdictionRules["XY"] = &JurisdictionRule{
+		CountryCode:       "XY",
+		BlockedAssetTypes: []AssetType{AssetTypeEquity},
+	}
+
+	issuerKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	asset, err := NewAsset(issuerKey, AssetTypeEquity, 100_000, "EUR", AssetMetadata{CompanyName: "TestCo"}, TransferRestrictions{})
+	require.NoError(t, err)
+
+	sellerKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	sellerKeyStr := base64.StdEncoding.EncodeToString(sellerKey.Public().Bytes())
+
+	buyerKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	buyerKeyStr := base64.StdEncoding.EncodeToString(buyerKey.Public().Bytes())
+
+	// Buyer is claims-only-onboarded: a real Claim attests to jurisdiction
+	// "XY" residency, but there is deliberately no legacy
+	// CredentialAttestation in bc.Credentials for this wallet.
+	claimIssuerKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	jurClaim, err := NewClaim(ClaimTopicJurisdictionResident, "", buyerKeyStr, "XY", 30, claimIssuerKey)
+	require.NoError(t, err)
+	bc.Claims[buyerKeyStr] = []*Claim{jurClaim}
+
+	err = bc.ValidateRFQAcceptCompliance(buyerKeyStr, sellerKeyStr, asset, 1, 100, "rfq:test-regression")
+	require.Error(t, err, "ApplyJurisdictionRule must fire for a claims-only-onboarded buyer exactly as it would for a legacy-credentialed one")
+	assert.Contains(t, err.Error(), "blocked")
+}
+
 func TestRFQRequestAndQuote_SignVerifyTamper(t *testing.T) {
 	requesterKey, err := GeneratePrivateKey()
 	require.NoError(t, err)
@@ -220,4 +266,224 @@ func TestPersistence_SaveAndLoadState_RoundTripRFQState(t *testing.T) {
 	assert.Equal(t, RFQRequestStatusQuoted, bc2.RFQRequests["req-1"].Status)
 	require.Len(t, bc2.RFQQuotes["req-1"], 1)
 	assert.Equal(t, RFQQuoteStatusActive, bc2.RFQQuotes["req-1"][0].Status)
+}
+
+// ---------------------------------------------------------------------------
+// Phase C3 — RFQ envelope encryption wiring
+// ---------------------------------------------------------------------------
+
+// seedEncryptionKeyForWallet attaches an X25519 encryption public key to
+// walletKey's CredentialAttestation (creating one if it doesn't already
+// exist), mirroring what commitIssuedCredential does in production.
+func seedEncryptionKeyForWallet(t *testing.T, bc *Blockchain, walletKey string, pub [32]byte) {
+	t.Helper()
+	b64 := base64.StdEncoding.EncodeToString(pub[:])
+	if cred := bc.Credentials[walletKey]; cred != nil {
+		cred.EncryptionPublicKey = b64
+		return
+	}
+	bc.Credentials[walletKey] = &CredentialAttestation{WalletPublicKey: walletKey, EncryptionPublicKey: b64}
+}
+
+func TestRecipientPubKeysForRFQ_CollectsRequesterDealerAndDelegate(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+
+	requesterKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	requesterKeyStr := base64.StdEncoding.EncodeToString(requesterKey.Public().Bytes())
+	requesterEncKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var requesterPub [32]byte
+	copy(requesterPub[:], requesterEncKP.PublicBytes())
+	seedEncryptionKeyForWallet(t, bc, requesterKeyStr, requesterPub)
+
+	dealerKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	dealerKeyStr := seedDesignatedMarketMaker(t, bc, "ASSET-001", dealerKey, "549300ACMECORP0030")
+	dealerEncKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var dealerPub [32]byte
+	copy(dealerPub[:], dealerEncKP.PublicBytes())
+	seedEncryptionKeyForWallet(t, bc, dealerKeyStr, dealerPub)
+
+	delegateEncKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var delegatePub [32]byte
+	copy(delegatePub[:], delegateEncKP.PublicBytes())
+	bc.Delegates = append(bc.Delegates, Node{EncryptionPublicKey: delegatePub})
+
+	recipients, err := bc.RecipientPubKeysForRFQ("ASSET-001", requesterKeyStr)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, [][32]byte{requesterPub, dealerPub, delegatePub}, recipients)
+}
+
+func TestRecipientPubKeysForRFQ_DeduplicatesAndErrorsWhenEmpty(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+
+	_, err := bc.RecipientPubKeysForRFQ("ASSET-001", "unknown-wallet")
+	require.Error(t, err, "no recipient with a configured encryption key should error")
+
+	requesterKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	requesterKeyStr := base64.StdEncoding.EncodeToString(requesterKey.Public().Bytes())
+	encKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var pub [32]byte
+	copy(pub[:], encKP.PublicBytes())
+	seedEncryptionKeyForWallet(t, bc, requesterKeyStr, pub)
+
+	// Delegate reuses the same key as the requester — must be deduplicated.
+	bc.Delegates = append(bc.Delegates, Node{EncryptionPublicKey: pub})
+
+	recipients, err := bc.RecipientPubKeysForRFQ("ASSET-001", requesterKeyStr)
+	require.NoError(t, err)
+	assert.Equal(t, [][32]byte{pub}, recipients)
+}
+
+func TestTryOpenRFQEnvelope_NoNodeKeyConfiguredFails(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+	recipientKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var recipientPub [32]byte
+	copy(recipientPub[:], recipientKP.PublicBytes())
+
+	env, err := SealRFQFields(RFQSensitiveFields{Quantity: 5, LimitPrice: 10}, [][32]byte{recipientPub})
+	require.NoError(t, err)
+
+	_, err = bc.tryOpenRFQEnvelope(env)
+	require.Error(t, err, "a node with no NodeEncryptionKeyPair configured must not be able to decrypt")
+}
+
+func TestTryOpenRFQEnvelope_NonRecipientNodeFails(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+	recipientKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var recipientPub [32]byte
+	copy(recipientPub[:], recipientKP.PublicBytes())
+
+	env, err := SealRFQFields(RFQSensitiveFields{Quantity: 5, LimitPrice: 10}, [][32]byte{recipientPub})
+	require.NoError(t, err)
+
+	// bc's own node key is a *different* keypair, not a recipient of env.
+	observerKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	bc.NodeEncryptionKeyPair = observerKP
+
+	_, err = bc.tryOpenRFQEnvelope(env)
+	require.Error(t, err, "a node that is not a recipient of the envelope must not be able to decrypt it")
+}
+
+// TestApplyRFQRequest_DecryptsEnvelopeForRecipientNode is an integration test
+// for Phase C3: when this node's NodeEncryptionKeyPair matches a recipient
+// of the request's Envelope, applyRFQRequest (invoked via SealRFQBlock) must
+// recover the real Quantity/LimitPrice into the canonical bc.RFQRequests
+// entry, even though the transaction's own Quantity/LimitPrice fields are
+// zeroed (as the sealing API handler would send them).
+func TestApplyRFQRequest_DecryptsEnvelopeForRecipientNode(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+
+	requesterKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	requesterKeyStr := base64.StdEncoding.EncodeToString(requesterKey.Public().Bytes())
+
+	nodeKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	bc.NodeEncryptionKeyPair = nodeKP
+	var nodePub [32]byte
+	copy(nodePub[:], nodeKP.PublicBytes())
+
+	env, err := SealRFQFields(RFQSensitiveFields{Quantity: 42, LimitPrice: 9.5}, [][32]byte{nodePub})
+	require.NoError(t, err)
+
+	req, err := NewRFQRequest(requesterKey, "ASSET-001", OrderSideBid, 42, 9.5, time.Now().Unix()+300)
+	require.NoError(t, err)
+	// Simulate the API handler's on-chain copy: sensitive fields zeroed,
+	// envelope attached.
+	onChainReq := *req
+	onChainReq.Quantity = 0
+	onChainReq.LimitPrice = 0
+	onChainReq.Envelope = env
+
+	bc.SealRFQBlock([]RFQTransaction{{Tx: Transaction{Sender: requesterKeyStr, RequiredSigs: 0}, Action: RFQActionRequest, Request: onChainReq}})
+
+	stored := bc.RFQRequests[req.ID]
+	require.NotNil(t, stored)
+	assert.InDelta(t, 42.0, stored.Quantity, 1e-9, "recipient node must recover plaintext Quantity from the envelope")
+	assert.InDelta(t, 9.5, stored.LimitPrice, 1e-9, "recipient node must recover plaintext LimitPrice from the envelope")
+}
+
+// TestApplyRFQRequest_NonRecipientNodeSeesZeroValues confirms the
+// deliberate, documented Phase C limitation: a node without a matching
+// NodeEncryptionKeyPair (e.g. a non-delegate observer) cannot decrypt the
+// envelope and stores zero-valued Quantity/LimitPrice, exactly matching what
+// the broadcast block payload itself carries for it.
+func TestApplyRFQRequest_NonRecipientNodeSeesZeroValues(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+
+	requesterKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	requesterKeyStr := base64.StdEncoding.EncodeToString(requesterKey.Public().Bytes())
+
+	otherKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	var otherPub [32]byte
+	copy(otherPub[:], otherKP.PublicBytes())
+
+	// bc has no NodeEncryptionKeyPair configured at all (observer node).
+	env, err := SealRFQFields(RFQSensitiveFields{Quantity: 42, LimitPrice: 9.5}, [][32]byte{otherPub})
+	require.NoError(t, err)
+
+	req, err := NewRFQRequest(requesterKey, "ASSET-001", OrderSideBid, 42, 9.5, time.Now().Unix()+300)
+	require.NoError(t, err)
+	onChainReq := *req
+	onChainReq.Quantity = 0
+	onChainReq.LimitPrice = 0
+	onChainReq.Envelope = env
+
+	bc.SealRFQBlock([]RFQTransaction{{Tx: Transaction{Sender: requesterKeyStr, RequiredSigs: 0}, Action: RFQActionRequest, Request: onChainReq}})
+
+	stored := bc.RFQRequests[req.ID]
+	require.NotNil(t, stored)
+	assert.Zero(t, stored.Quantity)
+	assert.Zero(t, stored.LimitPrice)
+}
+
+// TestApplyRFQQuote_DecryptsEnvelopeForRecipientNode mirrors
+// TestApplyRFQRequest_DecryptsEnvelopeForRecipientNode for quotes: Price/
+// Quantity are recovered from the Envelope by a recipient node.
+func TestApplyRFQQuote_DecryptsEnvelopeForRecipientNode(t *testing.T) {
+	bc := newRFQTestBlockchain(t)
+
+	requesterKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	requesterKeyStr := base64.StdEncoding.EncodeToString(requesterKey.Public().Bytes())
+	dealerKey, err := GeneratePrivateKey()
+	require.NoError(t, err)
+	dealerKeyStr := seedDesignatedMarketMaker(t, bc, "ASSET-001", dealerKey, "549300ACMECORP0031")
+
+	nodeKP, err := GenerateEncryptionKeyPair()
+	require.NoError(t, err)
+	bc.NodeEncryptionKeyPair = nodeKP
+	var nodePub [32]byte
+	copy(nodePub[:], nodeKP.PublicBytes())
+
+	request, err := NewRFQRequest(requesterKey, "ASSET-001", OrderSideBid, 10, 12.5, time.Now().Unix()+300)
+	require.NoError(t, err)
+	bc.SealRFQBlock([]RFQTransaction{{Tx: Transaction{Sender: requesterKeyStr, RequiredSigs: 0}, Action: RFQActionRequest, Request: *request}})
+
+	env, err := SealRFQFields(RFQSensitiveFields{Price: 11.75, Quantity: 10}, [][32]byte{nodePub})
+	require.NoError(t, err)
+	quote, err := NewRFQQuote(dealerKey, request.ID, 11.75, 10, time.Now().Unix()+300)
+	require.NoError(t, err)
+	onChainQuote := *quote
+	onChainQuote.Price = 0
+	onChainQuote.Quantity = 0
+	onChainQuote.Envelope = env
+
+	bc.SealRFQBlock([]RFQTransaction{{Tx: Transaction{Sender: dealerKeyStr, RequiredSigs: 0}, Action: RFQActionQuote, Quote: onChainQuote}})
+
+	require.Len(t, bc.RFQQuotes[request.ID], 1)
+	stored := bc.RFQQuotes[request.ID][0]
+	assert.InDelta(t, 11.75, stored.Price, 1e-9, "recipient node must recover plaintext Price from the envelope")
+	assert.InDelta(t, 10.0, stored.Quantity, 1e-9, "recipient node must recover plaintext Quantity from the envelope")
 }
